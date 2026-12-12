@@ -225,3 +225,13 @@ def test_the_gpu_memory_budget_is_passed_by_name(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
     assert "MASK_GPU_MEM_BUDGET_MB" in argv
     assert "7000" not in " ".join(argv)  # by name, never by value
+
+
+def test_the_header_states_the_budgets_bounds() -> None:
+    """GPU1-FIX S1: the operator's header names the bounds the driver enforces."""
+    from app.workers.matting import MAX_GPU_MEM_BUDGET_MB, MIN_GPU_MEM_BUDGET_MB
+
+    header = " ".join(SCRIPT.read_text().split())
+    bounds = f"minimum {MIN_GPU_MEM_BUDGET_MB}, maximum {MAX_GPU_MEM_BUDGET_MB}"
+    assert bounds == "minimum 10240, maximum 12288"
+    assert bounds in header

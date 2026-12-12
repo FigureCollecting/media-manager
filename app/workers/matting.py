@@ -57,8 +57,9 @@ CUDA_PROVIDER_OPTIONS: dict[str, Any] = {
     "arena_extend_strategy": "kSameAsRequested",
 }
 
-#: The env var holding the TOTAL GPU memory budget (MiB) for every session the
-#: batch loads together; each session's ``gpu_mem_limit`` is its share.
+#: The env var holding the GPU memory budget (MiB): the total of the sessions'
+#: arena caps (CUDA's own memory sits outside it) for every session the batch
+#: loads together; each session's ``gpu_mem_limit`` is its share.
 GPU_MEM_BUDGET_ENV = "MASK_GPU_MEM_BUDGET_MB"
 #: The default total (MiB): 12 GiB, which splits into today's 8/2/2 GiB caps, so
 #: the default changes no limit. Lower it only after a live peak measurement:
@@ -77,27 +78,28 @@ _DONOR_MIN_BYTES = 1 << 30
 #: The smallest total (MiB) that loads every model: BiRefNet's floor plus the
 #: donors' minimum (10240).
 MIN_GPU_MEM_BUDGET_MB = (BIREFNET_FLOOR_BYTES + _DONORS * _DONOR_MIN_BYTES) >> 20
+#: The largest total (MiB): today's caps, whose 12,288 MiB already exceed the
+#: 12,282 MiB card; a larger budget only raises caps the card cannot back.
+MAX_GPU_MEM_BUDGET_MB = DEFAULT_GPU_MEM_BUDGET_MB
+_BOUNDS = f"minimum {MIN_GPU_MEM_BUDGET_MB}, maximum {MAX_GPU_MEM_BUDGET_MB} MiB"
 
 
 def gpu_mem_budget_mb() -> int:
     """The total GPU budget in MiB from ``MASK_GPU_MEM_BUDGET_MB`` (default
-    ``DEFAULT_GPU_MEM_BUDGET_MB``); ValueError if it is not a whole number, is
-    not positive, or is below ``MIN_GPU_MEM_BUDGET_MB``."""
+    ``DEFAULT_GPU_MEM_BUDGET_MB``); ValueError unless it is plain ASCII digits
+    between ``MIN_GPU_MEM_BUDGET_MB`` and ``MAX_GPU_MEM_BUDGET_MB``."""
     raw = os.environ.get(GPU_MEM_BUDGET_ENV)
     if raw is None or raw.strip() == "":
         return DEFAULT_GPU_MEM_BUDGET_MB
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise ValueError(
-            f"{GPU_MEM_BUDGET_ENV}={raw!r} is not a whole number of MiB "
-            f"(minimum {MIN_GPU_MEM_BUDGET_MB})"
-        ) from None
+    digits = raw.strip()
+    # int() also takes '+10240', '10_240' and non-ASCII digits; refuse them.
+    if not (digits.isascii() and digits.isdigit()):
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={raw!r} is not a whole number of MiB ({_BOUNDS})")
+    value = int(digits)
     if value < MIN_GPU_MEM_BUDGET_MB:
-        raise ValueError(
-            f"{GPU_MEM_BUDGET_ENV}={value} is too small to load a model: "
-            f"minimum {MIN_GPU_MEM_BUDGET_MB} MiB"
-        )
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is too small to load a model: {_BOUNDS}")
+    if value > MAX_GPU_MEM_BUDGET_MB:
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is above today's caps: {_BOUNDS}")
     return value
 
 

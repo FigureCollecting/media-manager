@@ -117,24 +117,38 @@ def test_the_default_budget_keeps_the_current_caps(monkeypatch: pytest.MonkeyPat
     assert birefnet + 2 * isnet == 12288 << 20
 
 
-def test_a_larger_budget_gives_birefnet_its_floor_and_the_rest_to_the_donors(
+def test_a_budget_above_the_minimum_gives_birefnet_its_floor_and_the_rest_to_the_donors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "14336")
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "11264")
     assert matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) == 8 << 30
-    assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == 3 << 30
+    assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == 1536 << 20
     options = IsNetMattingBackend(model_path="/i.onnx").cuda_provider_options()
-    assert options["gpu_mem_limit"] == 3 << 30
+    assert options["gpu_mem_limit"] == 1536 << 20
     assert options["arena_extend_strategy"] == "kSameAsRequested"
 
 
-@pytest.mark.parametrize("raw", ["abc", "8.5", "-1", "0", "6144", "10239", "1"])
-def test_an_invalid_or_too_small_budget_is_refused(
+@pytest.mark.parametrize(
+    "raw",
+    [
+        *("abc", "8.5", "-1", "0", "6144", "10239", "1"),
+        # GPU1-FIX S1: above the card's caps, or not plain ASCII digits
+        *("12289", "99999999999999999", "+10240", "10_240", "１０２４０", "١٠٢٤٠"),
+    ],
+)
+def test_an_invalid_too_small_or_too_large_budget_is_refused(
     monkeypatch: pytest.MonkeyPatch, raw: str
 ) -> None:
     monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", raw)
-    with pytest.raises(ValueError, match="MASK_GPU_MEM_BUDGET_MB.*10240"):
+    with pytest.raises(ValueError, match="MASK_GPU_MEM_BUDGET_MB.*minimum 10240.*maximum 12288"):
         matting.gpu_mem_budget_mb()
+
+
+def test_the_maximum_budget_is_accepted_and_padding_is_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", " 12288\n")
+    assert matting.gpu_mem_budget_mb() == matting.MAX_GPU_MEM_BUDGET_MB == 12288
 
 
 def test_the_minimum_budget_loads_both_models_and_blank_is_the_default(
@@ -150,7 +164,7 @@ def test_the_minimum_budget_loads_both_models_and_blank_is_the_default(
     assert matting.gpu_mem_budget_mb() == 12288
 
 
-@pytest.mark.parametrize("budget", range(10240, 16385, 512))
+@pytest.mark.parametrize("budget", range(10240, 12289, 512))
 def test_no_accepted_budget_starves_birefnet(monkeypatch: pytest.MonkeyPatch, budget: int) -> None:
     monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", str(budget))
     birefnet = matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT)

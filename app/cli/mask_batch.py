@@ -2189,6 +2189,10 @@ def _run(
             "the residential check needs --residential-ip (or MASK_BATCH_RESIDENTIAL_IP), "
             "or --no-residential-check for a local run"
         )
+    try:
+        gpu_mem_budget_mb()  # a bad budget refuses dry runs too, before anything opens
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
     on_gpu = args.device != "cpu"
     gates = Gates(
         windows=windows,

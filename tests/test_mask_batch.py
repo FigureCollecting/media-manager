@@ -1248,6 +1248,18 @@ def test_main_refuses_a_malformed_work_list(
     assert "blob_sha256" in _refusal(capsys)
 
 
+def test_a_dry_run_refuses_an_invalid_gpu_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GPU1-FIX S4: the pre-flight checks the budget, so a dry run catches a bad
+    value before any connection opens or the plan runs."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "abc")
+    wl = _worklist_file(tmp_path, [])
+    code = mb.main(["run", "--worklist", str(wl), "--no-residential-check", "--dry-run"])
+    assert code == 2
+    assert "MASK_GPU_MEM_BUDGET_MB='abc'" in _refusal(capsys)
+
+
 def test_main_dry_run_prints_the_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
