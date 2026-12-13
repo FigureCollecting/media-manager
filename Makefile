@@ -2,7 +2,7 @@ SHELL := /bin/bash
 
 export PYTHONWARNINGS=ignore
 
-.PHONY: dev-up dev-down db-upgrade logs stubs test token
+.PHONY: dev-up dev-down db-upgrade logs stubs test plan-guard token
 
 dev-up:
 	docker compose up -d --build
@@ -21,6 +21,10 @@ stubs:
 
 test: stubs
 	poetry run pytest -q
+
+# -W: the file-wide PYTHONWARNINGS=ignore would hide an overdue REGISTRY entry's warning
+plan-guard: stubs
+	poetry run pytest -q -m plan_guard -W default::UserWarning
 
 token:
 	@[ -n "$(USER_ID)" ] || (echo "USER_ID is required"; exit 1)
