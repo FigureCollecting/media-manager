@@ -11,9 +11,50 @@ from types import SimpleNamespace
 import pytest
 
 import plan_guard
-from plan_guard import LOOK_AGAIN, REGISTRY, Allowed, RegistryOverdue, check_registry
+from plan_guard import (
+    COSTS,
+    LOOK_AGAIN,
+    REGISTRY,
+    Allowed,
+    RegistryOverdue,
+    allowed,
+    check_registry,
+    guarded,
+)
 
 pytestmark = pytest.mark.plan_guard
+
+#: the replay's index read of every original, a REGISTRY entry
+INDEX_READ = "SELECT images.id, images.sha256 FROM images"
+
+
+@pytest.mark.parametrize(
+    ("read", "ok"),
+    [
+        (("Seq Scan on images", "images", INDEX_READ), True),
+        (("Seq Scan on images", "images", INDEX_READ + " WHERE images.id > 1"), False),
+        (("Seq Scan on image_masks", "image_masks", INDEX_READ), False),
+        (("Seq Scan on images", "images", "SELECT images.id FROM images"), False),
+    ],
+    ids=["registered", "another statement", "a table the entry does not name", "unregistered"],
+)
+def test_only_a_registered_statement_may_read_its_tables_whole(
+    read: tuple[str, str, str], ok: bool
+) -> None:
+    assert allowed(read) is ok
+
+
+def test_an_unregistered_whole_read_fails_the_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard names every whole read no entry allows, at each planner
+    cost, and lets the registered one through."""
+    whole = [
+        ("Seq Scan on images", "images", INDEX_READ),
+        ("Seq Scan on images", "images", "SELECT images.id FROM images WHERE images.bytes > 1"),
+    ]
+    monkeypatch.setattr(plan_guard, "reads", lambda *_args: whole)
+    assert guarded(None, [], set()) == [  # type: ignore[arg-type]
+        f"rpc {cost}: Seq Scan on images: {whole[1][2]}" for cost in sorted(COSTS)
+    ]
 
 
 def _on(monkeypatch: pytest.MonkeyPatch, day: dt.date) -> None:

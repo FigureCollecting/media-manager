@@ -205,7 +205,7 @@ def filled_postgres() -> Iterator[sessionmaker[Session]]:
         engine.dispose()
         URLS.pop(engine, None)
     finally:
-        subprocess.run(["docker", "rm", "-f", container], capture_output=True, text=True)
+        subprocess.run(["docker", "rm", "-f", "-v", container], capture_output=True, text=True)
 
 
 # --------------------------------------------------------------------------
