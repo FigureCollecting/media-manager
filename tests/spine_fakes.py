@@ -21,7 +21,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import grpc
-from app.models import Image, ImageMask, ImageVersion, PublicObject, PublicObjectImage
+from app.models import (
+    FigureGallery,
+    Image,
+    ImageMask,
+    ImageVersion,
+    PublicObject,
+    PublicObjectImage,
+)
 from app.spine.media_v1 import media_pb2, media_pb2_grpc
 from sqlalchemy.orm import Session
 
@@ -163,6 +170,16 @@ GROUND = {
 }
 
 
+def _item_origin(image_id: int, tag: str) -> FigureGallery:
+    """A live gallery link to an MFC item image: mask-eligible on its own."""
+    return FigureGallery(
+        figure_id=f"fig-{tag}",
+        source_url=f"https://static.myfigurecollection.net/upload/items/1/{sha(tag)[:12]}.jpg",
+        image_id=image_id,
+        source="mfc",
+    )
+
+
 def seed_copy(
     db: Session,
     tag: str,
@@ -172,17 +189,22 @@ def seed_copy(
     deleted: bool = False,
     mime: str = "image/jpeg",
     own_grounding: dict[str, float] | None = None,
+    origins: bool = True,
 ) -> dict[str, Any]:
     """One original (``sha('orig:'+tag)``), its clean copy (``sha('clean:'+tag)``)
     and its mask rows: ``(pipeline_version, status, mask tag)``, the mask's
     bytes ``sha('mask:'+mask tag)``. ``extra_originals`` are other captures
-    of the picture, linked behind the copy."""
+    of the picture, linked behind the copy. Every image gets one live,
+    mask-eligible origin (an MFC item image: no grant needed) unless
+    ``origins`` is False, so the origin would serve an ``ok`` mask of it."""
     origin = sha(f"orig:{tag}")
     image = Image(sha256=origin, mime="image/jpeg", width=100, height=200, bytes=10)
     if deleted:
         image.deleted_at = AT
     db.add(image)
     db.flush()
+    if origins:
+        db.add(_item_origin(image.id, tag))
     db.add(ImageVersion(image_id=image.id, version_no=1, storage_key=f"o/{origin}"))
     clean = sha(f"clean:{tag}")
     version = ImageVersion(
@@ -213,6 +235,8 @@ def seed_copy(
         db.add(other)
         db.flush()
         db.add(PublicObjectImage(sha256=clean, image_id=other.id))
+        if origins:
+            db.add(_item_origin(other.id, extra))
         others.append(other.sha256)
     mask_shas = []
     for version_name, status, mask_tag in masks:

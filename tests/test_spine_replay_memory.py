@@ -21,7 +21,14 @@ import tracemalloc
 from typing import Any
 
 import grpc
-from app.models import Image, ImageMask, ImageVersion, PublicObject, PublicObjectImage
+from app.models import (
+    FigureGallery,
+    Image,
+    ImageMask,
+    ImageVersion,
+    PublicObject,
+    PublicObjectImage,
+)
 from app.spine import replay as rp
 from app.spine.media_client import RetryPolicy, SpineMediaClient, open_channel
 from app.spine.media_v1 import media_pb2
@@ -128,6 +135,23 @@ def _bulk_copies(db: Session, start: int, count: int) -> None:
         [{"sha256": c["sha256"], "image_id": i + 1} for i, c in zip(ids, copies, strict=True)],
     )
     db.execute(insert(ImageMask), rows)
+    # one live, mask-eligible origin each (an MFC item image), so the origin
+    # would serve the mask and the replay reports it
+    db.execute(
+        insert(FigureGallery),
+        [
+            {
+                "figure_id": f"fig-{i}",
+                "source_url": f"https://static.myfigurecollection.net/upload/items/1/{i}.jpg",
+                "image_id": i + 1,
+                "position": 0,
+                "source": "mfc",
+                "created_at": AT,
+                "updated_at": AT,
+            }
+            for i in ids
+        ],
+    )
     db.commit()
 
 

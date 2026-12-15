@@ -6,21 +6,37 @@ THE PLAN, read from the media DB. Every ORIGINAL behind a LIVE clean copy
 (``sanitized`` public object; live as app.publication.images_behind judges
 it: its version and every image behind it not soft-deleted), mapped to one
 copy: the copy minted from that image, else the lowest-addressed copy it is
-linked behind. Every mask row with bytes, judged per MASK BYTES, as the
-origin serves them: PUBLISHED when some ``ok`` row of a live copy carries
-them; otherwise WITHDRAWN -- a ``withdrawn`` row with its reason and instant,
-or an ``ok`` row of a dead copy (reason ``deleted``, as
-app.publication.mask_refusal says). ``held`` and other rows are never sent.
-A published row whose mask bytes have no ``mask`` public object is never
-reported (the origin would answer 404 for it): it is refused locally by name
-(``mask_object``).
-Store eligibility is NOT re-judged here: run ``masks reevaluate --apply``
-first, as for the origin.
+linked behind. Every ``ok`` or ``withdrawn`` mask row with bytes, judged per
+MASK BYTES EXACTLY AS THE ORIGIN SERVES THEM: by the origin's own judgment,
+app.publication.mask_judgments (the one servable() reads on every request),
+never by a copy of its rule. The bytes are PUBLISHED while some ``ok`` row's
+clean copy may carry them now: live, mask-eligible over the current origins
+of every image behind it, and no capture of the mask's own bytes deleted. A
+row is REPORTED when it is ``ok`` and its own copy may carry it. A row whose
+bytes are not published is WITHDRAWN: a ``withdrawn`` row with its reason and
+instant, an ``ok`` row with the origin's refusal (``deleted``, ``no_origin``,
+``user_photo``, ``not_granted``, ``unknown_origin``, ``store_revoked``) at
+the run's start. So the spine lists a mask exactly while the origin answers
+200 for it (SHOW-404: an ``ok`` row of a live copy used to be enough, and a
+picture captured again as a collector's photo left a listed address that
+answered 404). The clean copy is not judged by any of this: a refused mask
+leaves its photo listed, unmasked. ``held`` and other rows are never judged
+and never sent. A published row whose mask bytes have no ``mask`` public
+object is never reported (the origin would answer 404 for it): it is refused
+locally by name (``mask_object``).
+The replay only reads ``image_masks``: ``masks reevaluate --apply`` is what
+moves a refused row to ``withdrawn`` and back, and the replay does not wait
+for it. The grants and the revocations are the configured ones
+(MASK_STORE_GRANTS, MASK_STORE_REVOKED, MASK_MFC_OFFICIAL_GALLERY), which
+must be the origin pods' (one ConfigMap for both), plus the persisted
+revocations, read once per batch. A judgment that raises is never a refusal:
+it ends the run (a database fault must not withdraw a mask).
 
 THE INDEX AND THE DETAILS. The run holds only the plan's index for its whole
-length (each original's copy, the live copies, the published mask bytes, the
-masked copies), read in streamed columns, and reads each batch's copies (their
-records and mask rows) when the batch comes: its memory is the index plus one
+length (each original's copy, the live copies, the masked copies), read in
+streamed columns, and reads each batch's copies (their records and mask rows)
+and judges their masks when the batch comes, so a judgment is minutes old
+when it is sent: its memory is the index plus one
 batch, never the whole media DB (the whole plan measured 2.37 GB at 282k
 originals, GKPH-S3-2). The mask batch may write while a run goes: a mask row
 written after the index was read waits for the next run.
@@ -86,6 +102,7 @@ import grpc
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, aliased
 
+from .. import publication
 from ..models import Image as ImageModel
 from ..models import (
     ImageMask,
@@ -97,6 +114,7 @@ from ..models import (
 )
 from ..workers.grounding import AlphaGrounding
 from ..workers.mask import MASK_PIPELINE_VERSION
+from ..workers.mask_policy import Revoked
 from ..workers.mask_seed import CLEAN_PIPELINE_VERSION
 from . import messages as msg
 from .field_rules import MAX_ORIGIN_FILTER, FieldRefused
@@ -142,19 +160,22 @@ class Withdrawal:
 
 @dataclass
 class Plan:
-    """The INDEX, held for the whole run (``copy_of``, ``live``,
-    ``published``, ``masked``), and the DETAILS of the copies last
-    :meth:`load`-ed (``copies``, ``reports``, ``withdrawals``,
-    ``objectless``): the run loads one batch's copies at a time, so its
-    memory is the index plus one batch, whatever the size of the media DB."""
+    """The INDEX, held for the whole run (``copy_of``, ``live``, ``masked``),
+    and the DETAILS of the copies last :meth:`load`-ed (``copies``,
+    ``published``, ``reports``, ``withdrawals``, ``objectless``): the run
+    loads one batch's copies at a time, so its memory is the index plus one
+    batch, whatever the size of the media DB."""
 
     #: origin sha -> the clean copy reported for its depictions (live copies only)
     copy_of: dict[str, str]
     #: the live clean copies' records (loaded copies only)
     copies: dict[str, msg.CopyRecord]
     live: set[str]
-    #: mask bytes some ok row of a live copy carries
-    published: set[str]
+    #: mask bytes of the loaded copies that the origin serves now
+    #: (app.publication.mask_judgments: some ok row's copy may carry them)
+    published: set[str] = field(default_factory=set)
+    #: ok rows with mask bytes the index counted (the plan line; judged per batch)
+    ok_mask_rows: int = 0
     reports: dict[str, list[msg.MaskRecord]] = field(default_factory=dict)
     withdrawals: dict[str, list[Withdrawal]] = field(default_factory=dict)
     #: every copy with a mask row (live or not)
@@ -163,8 +184,8 @@ class Plan:
     objectless: dict[str, list[str]] = field(default_factory=dict)
     #: the newest mask row the index read: a row written after it (the mask
     #: batch runs alongside) waits for the next run, as it did when the whole
-    #: plan was read at once, so a withdrawal is never judged against a
-    #: ``published`` that has not seen the row
+    #: plan was read at once. The JUDGMENT reads the rows as they are when the
+    #: batch comes, a newer ok row included: the origin serves by it
     last_mask_id: int = 0
     _originals: dict[str, list[str]] | None = field(default=None, init=False, repr=False)
 
@@ -185,14 +206,28 @@ class Plan:
 
     def load(self, db: Session, copies: Iterable[str]) -> None:
         """Read the details of ``copies`` (read only), replacing the last
-        ones: their records when live, their reports, withdrawals and
-        objectless masks."""
+        ones: their records when live, their masks as the origin judges them
+        now (published, reports, withdrawals) and their objectless masks."""
         self.copies, self.reports, self.withdrawals, self.objectless = {}, {}, {}, {}
+        self.published = set()
         wanted = sorted(set(copies))
+        # The persisted revocations, read once for these copies (the origin
+        # reads them per request); the configured ones are the origin's.
+        revoked = publication.store_revocations(db) if wanted else frozenset()
         for i in range(0, len(wanted), DETAIL_CHUNK):
-            self._load_chunk(db, wanted[i : i + DETAIL_CHUNK])
+            self._load_chunk(db, wanted[i : i + DETAIL_CHUNK], revoked)
 
-    def _load_chunk(self, db: Session, chunk: list[str]) -> None:
+    def _judge(self, db: Session, mask_sha256: str, revoked: Revoked) -> dict[str, str | None]:
+        """The origin's judgment of the mask bytes, by ok row's clean copy
+        (app.publication.mask_judgments, with the configured grants); the
+        bytes are published while any copy may carry them. Nothing is caught
+        here: a judgment that raises ends the run."""
+        verdicts = dict(publication.mask_judgments(db, mask_sha256, None, revoked))
+        if None in verdicts.values():
+            self.published.add(mask_sha256)
+        return verdicts
+
+    def _load_chunk(self, db: Session, chunk: list[str], revoked: Revoked) -> None:
         mask_rows = list(
             db.execute(
                 select(ImageMask)
@@ -203,7 +238,14 @@ class Plan:
         by_copy: dict[str, list[ImageMask]] = {}
         for row in mask_rows:
             by_copy.setdefault(row.source_sha256, []).append(row)
-        mask_shas = sorted({r.mask_sha256 for r in mask_rows if r.mask_sha256})
+        #: held, empty, ineligible and failed rows are never judged and never sent
+        sendable = [
+            (r, r.mask_sha256)
+            for r in mask_rows
+            if r.mask_sha256 and r.status in ("ok", "withdrawn")
+        ]
+        mask_shas = sorted({mask_sha for _, mask_sha in sendable})
+        judged = {mask_sha: self._judge(db, mask_sha, revoked) for mask_sha in mask_shas}
         mask_objects = {
             o.sha256: o
             for o in db.execute(
@@ -230,19 +272,19 @@ class Plan:
                 dominant_color=look.plain_dominant_color if look else None,
                 own_grounding=look.own_alpha_grounding if look else None,
             )
-        for row in mask_rows:
-            if not row.mask_sha256 or row.status not in ("ok", "withdrawn"):
-                continue
-            if row.status == "ok" and row.source_sha256 in self.live:
-                mask_obj = mask_objects.get(row.mask_sha256)
+        for row, mask_sha in sendable:
+            #: why the origin would not serve the bytes through this row's copy
+            refusal = judged[mask_sha].get(row.source_sha256, NO_REASON)
+            if row.status == "ok" and refusal is None:
+                mask_obj = mask_objects.get(mask_sha)
                 if mask_obj is None:
-                    self.objectless.setdefault(row.source_sha256, []).append(row.mask_sha256)
+                    self.objectless.setdefault(row.source_sha256, []).append(mask_sha)
                     continue
                 self.reports.setdefault(row.source_sha256, []).append(
                     msg.MaskRecord(
                         clean_sha256=row.source_sha256,
                         pipeline_version=row.pipeline_version,
-                        mask_sha256=row.mask_sha256,
+                        mask_sha256=mask_sha,
                         mime=mask_obj.mime,
                         generated_at=mask_obj.created_at,
                         grounding={name: getattr(row, name) for name in GROUNDING_FIELDS},
@@ -250,11 +292,11 @@ class Plan:
                         dominant_color=row.masked_dominant_color,
                     )
                 )
-            elif row.mask_sha256 not in self.published:
+            elif mask_sha not in self.published:
                 if row.status == "withdrawn":
-                    withdrawn = Withdrawal(row.mask_sha256, row.reason or NO_REASON, row.updated_at)
+                    withdrawn = Withdrawal(mask_sha, row.reason or NO_REASON, row.updated_at)
                 else:
-                    withdrawn = Withdrawal(row.mask_sha256, "deleted", None)
+                    withdrawn = Withdrawal(mask_sha, refusal, None)
                 self.withdrawals.setdefault(row.source_sha256, []).append(withdrawn)
 
 
@@ -344,8 +386,8 @@ def load_plan(db: Session, *, details: bool = True) -> Plan:
             copy_of[origin] = mapped
     del behind, owned
 
-    published: set[str] = set()
     masked: set[str] = set()
+    ok_mask_rows = 0
     last_mask_id = 0
     for mask_id, source, status, mask_sha in db.execute(
         select(
@@ -356,13 +398,12 @@ def load_plan(db: Session, *, details: bool = True) -> Plan:
         if not mask_sha or status not in ("ok", "withdrawn"):
             continue
         masked.add(source)
-        if status == "ok" and source in live:
-            published.add(mask_sha)
+        ok_mask_rows += status == "ok"
     plan = Plan(
         copy_of=copy_of,
         copies={},
         live=live,
-        published=published,
+        ok_mask_rows=ok_mask_rows,
         masked=masked,
         last_mask_id=last_mask_id,
     )
@@ -892,7 +933,7 @@ def run_replay(
             "dry_run": config.dry_run,
             "originals": len(plan.copy_of),
             "live_copies": len(plan.live),
-            "published_masks": len(plan.published),
+            "ok_mask_rows": plan.ok_mask_rows,
             "batches": len(batches),
             "cursor": cursor,
         }

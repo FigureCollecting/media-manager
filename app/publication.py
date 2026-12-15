@@ -53,7 +53,7 @@ follow-up, not done here.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -203,6 +203,33 @@ def _captures_live(db: Session, sha256: str) -> bool:
     return dead is None
 
 
+def mask_judgments(
+    db: Session,
+    mask_sha256: str,
+    store_grants: StoreGrants | None = None,
+    revoked: Revoked | None = None,
+) -> Iterator[tuple[str, str | None]]:
+    """The judgment of the mask bytes ``mask_sha256``, one ``ok`` row at a
+    time, in row order: the row's clean copy, and why it may not carry the
+    mask now (None while it may). A soft-deleted capture of the mask's own
+    bytes refuses every row (``deleted``); otherwise each row is
+    ``mask_refusal`` of its copy. A mask is PUBLISHED while any judgment is
+    None.
+
+    THE ONE RULE for a mask, read by the origin on every request (servable)
+    and by the spine replay for every mask it sends (app.spine.replay): the
+    spine must list exactly what this origin serves. Lazy, so a reader that
+    stops at the first None judges no more copies than it needs."""
+    captured = _captures_live(db, mask_sha256)
+    sources = db.execute(
+        select(ImageMask.source_sha256)
+        .where(ImageMask.mask_sha256 == mask_sha256, ImageMask.status == "ok")
+        .order_by(ImageMask.id)
+    ).scalars()
+    for source in sources.all():
+        yield source, (mask_refusal(db, source, store_grants, revoked) if captured else "deleted")
+
+
 def servable(
     db: Session,
     obj: PublicObject,
@@ -213,15 +240,11 @@ def servable(
     ``store_revocations(db)``, read per judgment."""
     if obj.kind == "sanitized":
         return images_behind(db, obj.sha256) is not None
+    if obj.kind == "mask":
+        judgments = mask_judgments(db, obj.sha256, store_grants, revoked)
+        return any(refusal is None for _, refusal in judgments)
     if not _captures_live(db, obj.sha256):
         return False
-    if obj.kind == "mask":
-        sources = db.execute(
-            select(ImageMask.source_sha256).where(
-                ImageMask.mask_sha256 == obj.sha256, ImageMask.status == "ok"
-            )
-        ).scalars()
-        return any(mask_refusal(db, s, store_grants, revoked) is None for s in sources)
     # 'matted' -- and any kind not named above -- is derivative work cut from
     # a clean copy: served while its own version is live and that copy may
     # carry a mask, judged over every image behind it.
