@@ -43,7 +43,7 @@ import datetime as dt
 import functools
 import hashlib
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
@@ -605,14 +605,27 @@ def reevaluate_masks(
     never stops the rest. ``source`` judges only the rows of clean copies
     with a live origin of that source -- nothing else is touched -- and
     ``revoked`` overrides the revocations, as in ``run_mask_batch``. The
-    rows are judged ``batch_size`` (REEVALUATE_BATCH) at a time, each batch
-    inside ``batch_scope(index, judge)`` (1-based), which returns judge's
-    part of the report."""
+    rows are read and judged ``batch_size`` (REEVALUATE_BATCH) at a time, in
+    id order, each batch inside ``batch_scope(index, judge)`` (1-based),
+    which returns judge's part of the report; a row the mask batch writes
+    during the run is judged too."""
     query = select(ImageMask).where(ImageMask.status.in_(("ok", "withdrawn")))
     if source is not None:
         query = query.where(ImageMask.source_sha256.in_(_of_source(source_key(source))))
-    rows = list(db.execute(query.order_by(ImageMask.id)).scalars())
     size = batch_size or REEVALUATE_BATCH
+
+    def batches() -> Iterator[list[ImageMask]]:
+        """The rows in id order, ``size`` at a time (keyset): never all of
+        them at once (~3.5 KB a row measured; over a million rows today)."""
+        after = 0
+        while True:
+            page = query.where(ImageMask.id > after).order_by(ImageMask.id).limit(size)
+            batch = list(db.execute(page).scalars())
+            if not batch:
+                return
+            after = batch[-1].id
+            yield batch
+
     now = dt.datetime.now(dt.UTC)
 
     def judge(batch: list[ImageMask]) -> dict[str, Any]:
@@ -644,8 +657,7 @@ def reevaluate_masks(
     withdrawn: list[str] = []
     restored: list[str] = []
     unchanged = 0
-    for index, start in enumerate(range(0, len(rows), size), start=1):
-        batch = rows[start : start + size]
+    for index, batch in enumerate(batches(), start=1):
         part = (
             judge(batch)
             if batch_scope is None
