@@ -1855,6 +1855,44 @@ class TestStoreRevocation:
         assert [s for _, part in scoped for s in part["withdrawn"]] == expected["withdrawn"]
         assert sorted(expected["withdrawn"]) == sorted([shas["shop1"], shas["shop2"]])
 
+    def test_a_reevaluation_reads_its_rows_a_batch_at_a_time(
+        self, db_session: Session, store: LocalObjectStore
+    ) -> None:
+        """SHOW-404: reading every ok and withdrawn row at once measured ~3.5 KB
+        a row on postgres:17 (1.07 GB at 280k rows), so at ~1.16M rows the masks
+        Job (1Gi) could never start judging. Each read of image_masks is one
+        batch (keyset by id); the report is the same, withdrawals included."""
+        from app.models import MaskStoreRevocation
+        from app.workers.mask_job import reevaluate_masks
+        from sqlalchemy import event
+
+        shas = self._settle_all(db_session, store)
+        db_session.add(MaskStoreRevocation(source="shop"))
+        db_session.commit()
+        expected = reevaluate_masks(db_session, dry_run=True, batch_size=100)
+        fetched: list[int] = []
+        engine = db_session.get_bind()
+
+        def count(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+            if "FROM image_masks" in statement:
+                assert "LIMIT" in statement, statement
+                fetched.append(1)
+
+        event.listen(engine, "after_cursor_execute", count)
+        try:
+            report = reevaluate_masks(db_session, dry_run=False, batch_size=2)
+        finally:
+            event.remove(engine, "after_cursor_execute", count)
+        assert fetched, "the rows were read"
+        assert expected == {**report, "dry_run": True}
+        assert sorted(report["withdrawn"]) == sorted([shas["shop1"], shas["shop2"]])
+        rows = len(expected["withdrawn"]) + len(expected["restored"]) + expected["unchanged"]
+        # several batches, so the keyset has to move: one read per batch and the empty last one
+        assert rows > 2 and len(fetched) == (rows + 1) // 2 + 1
+        # and a second pass finds what the first wrote: every row seen once
+        again = reevaluate_masks(db_session, dry_run=False, batch_size=2)
+        assert (again["withdrawn"], again["restored"], again["unchanged"]) == ([], [], rows)
+
     def test_a_reevaluation_limited_to_a_source_names_it_as_the_policy_does(
         self, db_session: Session, store: LocalObjectStore
     ) -> None:
