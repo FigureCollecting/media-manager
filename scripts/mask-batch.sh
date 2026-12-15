@@ -25,8 +25,8 @@
 #                         through the tunnel); media-manager's settings read it, default 1800
 #   MASK_GPU_MEM_BUDGET_MB   the total of the sessions' arena caps (CUDA's own memory sits outside it), in MiB:
 #                         default 12288, minimum 10240, maximum 12288. BiRefNet keeps 8 GiB, each IS-Net
-#                         takes half the rest. The default keeps the 8/2/2 GiB caps; the arena now grows by
-#                         the size requested instead of doubling. Lower it only after a live peak measurement
+#                         takes half the rest. The default keeps the 8/2/2 GiB caps. Lower it only after a
+#                         live peak measurement
 #   MASK_BATCH_NAME       the container name (default mask-batch): one batch at a time; stop it
 #                         with `docker stop -t 120 mask-batch` (it finishes the images past the GPU;
 #                         the others in flight are not recorded and run again first)

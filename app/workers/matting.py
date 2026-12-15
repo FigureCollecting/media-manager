@@ -49,13 +49,10 @@ MATTING_DEVICES = ("cuda", "auto", "cpu")
 
 #: The CUDA execution provider options every GPU session shares; each model
 #: adds its own arena cap (``gpu_mem_limit``, its share of the total budget).
-#: ``kSameAsRequested`` grows an arena by the size asked for, not by doubling
-#: (onnxruntime's default ``kNextPowerOfTwo``), so an arena stops at what the
-#: model needs instead of rounding up to the next power of two.
-CUDA_PROVIDER_OPTIONS: dict[str, Any] = {
-    "device_id": 0,
-    "arena_extend_strategy": "kSameAsRequested",
-}
+#: The arenas grow by onnxruntime's default doubling: with ``kSameAsRequested``
+#: BiRefNet fails inside its 8 GiB cap on the first image (GPU-CAP, RTX 4070 Ti),
+#: and doubling runs it in the same cap with the same masks.
+CUDA_PROVIDER_OPTIONS: dict[str, Any] = {"device_id": 0}
 
 #: The env var holding the GPU memory budget (MiB): the total of the sessions'
 #: arena caps (CUDA's own memory sits outside it) for every session the batch

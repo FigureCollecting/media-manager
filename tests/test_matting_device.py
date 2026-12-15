@@ -87,9 +87,37 @@ def test_cuda_is_the_default_and_asks_for_cuda_first_with_the_pinned_options(
     assert session.requested[0] == ("CUDAExecutionProvider", backend.cuda_provider_options())
     # GPU1-FIX: BiRefNet keeps its 8 GiB floor at the default 12288 MiB budget
     assert backend.cuda_provider_options() == {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": 8 << 30}
-    assert CUDA_PROVIDER_OPTIONS["device_id"] == 0
-    assert CUDA_PROVIDER_OPTIONS["arena_extend_strategy"] == "kSameAsRequested"
+    assert CUDA_PROVIDER_OPTIONS == {"device_id": 0}
     assert backend.active_provider == "CUDAExecutionProvider"
+
+
+@pytest.mark.parametrize("budget", [10240, 12288])
+def test_every_cuda_session_grows_its_arena_by_onnxruntimes_default_doubling(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    """GPU-CAP: with ``arena_extend_strategy=kSameAsRequested`` BiRefNet fails on
+    its first image inside its 8 GiB cap (BFCArena "Available memory ... is
+    smaller than requested", decoder_block1 aspp_deforms.2; 2 of 2 runs on the
+    RTX 4070 Ti); with onnxruntime's default doubling the same cap runs all 18
+    bench images with the same masks. CI has no GPU or weights, so this pins
+    the strategy every session the mask batch really opens asks for: none set,
+    i.e. onnxruntime's default. GPU1-FIX's tests checked that the options were
+    passed through and asserted the new strategy itself, so nothing ran the
+    model under it."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", str(budget))
+    backend = masks_cli.make_backend(
+        "birefnet-basekept", "/b.onnx", "/g.onnx", "/a.onnx", device="cuda", cpu_threads=0
+    )
+    assert backend is not None
+    backend.load()
+    cuda = [
+        dict(options)
+        for session in fake_ort.sessions
+        for name, options in [p for p in session.requested if isinstance(p, tuple)]
+        if name == "CUDAExecutionProvider"
+    ]
+    assert len(cuda) == 3
+    assert all("arena_extend_strategy" not in options for options in cuda)
 
 
 def test_each_model_has_its_own_gpu_arena_cap() -> None:
@@ -124,8 +152,7 @@ def test_a_budget_above_the_minimum_gives_birefnet_its_floor_and_the_rest_to_the
     assert matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) == 8 << 30
     assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == 1536 << 20
     options = IsNetMattingBackend(model_path="/i.onnx").cuda_provider_options()
-    assert options["gpu_mem_limit"] == 1536 << 20
-    assert options["arena_extend_strategy"] == "kSameAsRequested"
+    assert options == {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": 1536 << 20}
 
 
 @pytest.mark.parametrize(
