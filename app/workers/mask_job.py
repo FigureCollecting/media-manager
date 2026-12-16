@@ -601,8 +601,8 @@ def reevaluate_masks(
     version's mask is as addressable as the current one's. Dry run unless
     ``dry_run=False``; held, empty, ineligible and failed rows are never
     touched. Each change is committed on its own, and a row whose judgment
-    raises is judged refused (reason: the exception's class) -- one bad row
-    never stops the rest. ``source`` judges only the rows of clean copies
+    raises is left as it is and listed under ``errors`` (a database error is
+    no judgment) -- one bad row never stops the rest. ``source`` judges only the rows of clean copies
     with a live origin of that source -- nothing else is touched -- and
     ``revoked`` overrides the revocations, as in ``run_mask_batch``. The
     rows are read and judged ``batch_size`` (REEVALUATE_BATCH) at a time, in
@@ -629,17 +629,19 @@ def reevaluate_masks(
     now = dt.datetime.now(dt.UTC)
 
     def judge(batch: list[ImageMask]) -> dict[str, Any]:
-        part: dict[str, Any] = {"withdrawn": [], "restored": [], "unchanged": 0}
+        part: dict[str, Any] = {"withdrawn": [], "restored": [], "unchanged": 0, "errors": []}
         for row in batch:
             sha = row.source_sha256
             try:
                 refusal = mask_refusal(db, sha, store_grants, revoked)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- no judgment: the row stays, the run counts it
                 db.rollback()
-                refusal = type(exc).__name__
+                part["errors"].append(sha)
                 logger.warning(
-                    "mask_reevaluate_failed", extra={"source_sha256": sha, "reason": refusal}
+                    "mask_reevaluate_failed",
+                    extra={"source_sha256": sha, "reason": type(exc).__name__},
                 )
+                continue
             if row.status == "ok" and refusal is not None:
                 part["withdrawn"].append(sha)
                 status, reason = "withdrawn", refusal
@@ -657,6 +659,7 @@ def reevaluate_masks(
     withdrawn: list[str] = []
     restored: list[str] = []
     unchanged = 0
+    errors: list[str] = []
     for index, batch in enumerate(batches(), start=1):
         part = (
             judge(batch)
@@ -666,11 +669,13 @@ def reevaluate_masks(
         withdrawn += part["withdrawn"]
         restored += part["restored"]
         unchanged += part["unchanged"]
+        errors += part["errors"]
     return {
         "dry_run": dry_run,
         "withdrawn": withdrawn,
         "restored": restored,
         "unchanged": unchanged,
+        "errors": errors,
     }
 
 

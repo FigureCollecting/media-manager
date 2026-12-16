@@ -186,6 +186,30 @@ class TestSampleRun:
         code, applied = _run(capsys, "--sandbox", sandbox, "reevaluate", "--apply")
         assert (code, applied["dry_run"]) == (0, False)
 
+    def test_reevaluate_exits_non_zero_when_a_judgment_raises(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        model: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SHOW-404 B2: an error leaves every row as it is and the run fails."""
+        from app.models import ImageMask
+        from app.workers import mask_job
+
+        _run(capsys, "--sandbox", sandbox, "seed", "--sample", str(SAMPLE))
+        _run(capsys, "--sandbox", sandbox, "run", "--apply")
+        before = sorted((r.id, r.status, r.reason) for r in _rows(sandbox, ImageMask))
+
+        def broken(*_: object, **__: object) -> None:
+            raise RuntimeError("column image_versions.kind does not exist")
+
+        monkeypatch.setattr(mask_job, "mask_refusal", broken)
+        code, applied = _run(capsys, "--sandbox", sandbox, "reevaluate", "--apply")
+        assert code == 1
+        assert applied["errors"] == len([s for _, s, _ in before if s in ("ok", "withdrawn")]) > 0
+        assert sorted((r.id, r.status, r.reason) for r in _rows(sandbox, ImageMask)) == before
+
     def test_reevaluate_judges_batch_by_batch_each_batch_its_own_trace(
         self,
         sandbox: str,
