@@ -21,6 +21,7 @@ from typing import Any
 import grpc
 import pytest
 from app.cli import mask_report as cli
+from app.config import get_settings
 from app.models import Base
 from app.spine.media_client import RetryPolicy, SpineMediaClient, open_channel
 from app.spine.media_v1 import media_pb2
@@ -202,9 +203,15 @@ def test_u12_each_mm_report_batch_is_an_item_whose_trace_reaches_its_spine_calls
         fake.depict(str(seeded[tag]["origin"]))
     monkeypatch.setenv("OTEL_PROPAGATION_ALLOWLIST", "127.0.0.1")
     monkeypatch.setenv("JOB_NAME", "mm-report-29312345")
+    # the replay refuses a run with no granted store domain (SHOW-404 B1)
+    monkeypatch.setenv("MASK_STORE_GRANTS", '{"gkloot": ["www.gkloot.com"]}')
+    get_settings.cache_clear()
     with serve(fake) as url:
         monkeypatch.setenv("SPINE_MEDIA_URL", url)
-        assert cli.main(["--sandbox", sandbox, "--batch-size", "1"]) == 0
+        try:
+            assert cli.main(["--sandbox", sandbox, "--batch-size", "1"]) == 0
+        finally:
+            get_settings.cache_clear()
     lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
     start, end = lines[0], lines[-1]
     assert (start["event"], start["service"], start["job"]) == (

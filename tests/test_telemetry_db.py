@@ -25,6 +25,7 @@ from app.cli import display_copy as cli
 from app.cli import mask_batch as mb
 from app.cli import mask_report
 from app.cli import masks as masks_cli
+from app.config import get_settings
 from app.object_store import LocalObjectStore
 from app.telemetry import db as tdb
 from app.workers import display_copy as dc
@@ -140,8 +141,16 @@ def test_the_display_cli_names_its_connections_with_its_command_and_run(
 
 def _replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
     monkeypatch.delenv("SPINE_MEDIA_URL", raising=False)
+    # the replay refuses a run with no granted store domain (SHOW-404 B1)
+    monkeypatch.setenv("MASK_STORE_GRANTS", '{"gkloot": ["www.gkloot.com"]}')
+    get_settings.cache_clear()
     sandbox, _ = report_sandbox(tmp_path)
-    return mask_report.main(["--sandbox", sandbox, "--dry-run"])
+    try:
+        code = mask_report.main(["--sandbox", sandbox, "--dry-run"])
+    finally:
+        get_settings.cache_clear()
+    assert code == 0
+    return code
 
 
 def _batch(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> int:
