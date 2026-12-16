@@ -172,7 +172,7 @@ class TestSampleRun:
         assert dry["counts"]["ineligible"] == 2
 
     def test_reevaluate_is_a_dry_run_unless_applied(
-        self, sandbox: str, capsys: pytest.CaptureFixture[str], model: None
+        self, sandbox: str, capsys: pytest.CaptureFixture[str], model: None, store_granted: None
     ) -> None:
         from app.models import ImageMask
 
@@ -191,9 +191,12 @@ class TestSampleRun:
         sandbox: str,
         capsys: pytest.CaptureFixture[str],
         model: None,
+        store_granted: None,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """SHOW-404 B2: an error leaves every row as it is and the run fails."""
+        """SHOW-404 B2: an error leaves every row as it is and the run fails;
+        a lasting one stops the run after MAX_CONSECUTIVE_ERRORS rows, and
+        job.end says error, not ok."""
         from app.models import ImageMask
         from app.workers import mask_job
 
@@ -205,9 +208,15 @@ class TestSampleRun:
             raise RuntimeError("column image_versions.kind does not exist")
 
         monkeypatch.setattr(mask_job, "mask_refusal", broken)
-        code, applied = _run(capsys, "--sandbox", sandbox, "reevaluate", "--apply")
+        code = cli.main(["--sandbox", sandbox, "reevaluate", "--apply"])
+        out = capsys.readouterr().out
+        applied = _report(out)
+        end = json.loads(out.splitlines()[-1])
+        rows = len([s for _, s, _ in before if s in ("ok", "withdrawn")])
         assert code == 1
-        assert applied["errors"] == len([s for _, s, _ in before if s in ("ok", "withdrawn")]) > 0
+        assert applied["errors"] == mask_job.MAX_CONSECUTIVE_ERRORS < rows
+        assert applied["stopped"] == "5 judgments in a row raised RuntimeError: the run stopped"
+        assert (end["code"], end["level"], end["exit"]) == ("error", "warn", 1)
         assert sorted((r.id, r.status, r.reason) for r in _rows(sandbox, ImageMask)) == before
 
     def test_reevaluate_judges_batch_by_batch_each_batch_its_own_trace(
@@ -220,8 +229,9 @@ class TestSampleRun:
     ) -> None:
         """LG-U11, fc-shared's job model: the run is one root trace; each batch
         of rows is an ITEM, a new root trace linked to the run, holding the
-        batch's own lines (its app.reevaluate_batch line and a line per mask it
-        withdrew or restored); every line carries run_id, the run's trace id."""
+        batch's own app.reevaluate_batch line (what it judged); the masks
+        written after every row is judged (SHOW-404 B1) are lines of the run
+        itself; every line carries run_id, the run's trace id."""
         from app.models import ImageMask
         from app.workers import mask_job
 
@@ -230,19 +240,25 @@ class TestSampleRun:
         store_sha = next(
             i["source_sha256"] for i in applied["items"] if i["figure_ids"] == ["sample:4"]
         )
-        monkeypatch.delenv("MASK_STORE_GRANTS")  # the grant is gone: its mask is withdrawn
+        # the store's name misspelled: its mask is withdrawn, allowed for this one run
+        monkeypatch.setenv(
+            "MASK_STORE_GRANTS", json.dumps({"example-stor": ["example-store.test"]})
+        )
         get_settings.cache_clear()
         monkeypatch.setattr(mask_job, "REEVALUATE_BATCH", 2)
         judged = len([r for r in _rows(sandbox, ImageMask) if r.status in ("ok", "withdrawn")])
-        assert cli.main(["--sandbox", sandbox, "reevaluate", "--apply"]) == 0
+        argv = ["--sandbox", sandbox, "reevaluate", "--apply", "--allow-withdrawals", "1"]
+        assert cli.main(argv) == 0
         lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
         run_id = lines[0]["trace_id"]
         batches = [x for x in lines if x["event"] == "app.reevaluate_batch"]
         assert [x["batch"] for x in batches] == list(range(1, (judged + 1) // 2 + 1))
+        assert sum(x["to_withdraw"] for x in batches) == 1
+        assert sum(x["unchanged"] for x in batches) == judged - 1
         traces = [x["trace_id"] for x in batches]
         assert len({run_id, *traces}) == len(batches) + 1  # a new trace per batch
         (withdrawn,) = (x for x in lines if x["event"] == "app.withdrawn")
-        assert withdrawn["value"] == store_sha and withdrawn["trace_id"] in traces
+        assert withdrawn["value"] == store_sha and withdrawn["trace_id"] == run_id
         assert {x["run_id"] for x in lines} == {run_id}
         end = lines[-1]
         assert (end["event"], end["trace_id"], end["withdrawn"], end["restored"]) == (
@@ -272,6 +288,124 @@ class TestSampleRun:
         assert code == 0
         assert len(summary["items"]) == 2
         assert json.loads(target.read_text()) == summary
+
+
+@pytest.fixture()
+def settled(
+    sandbox: str, capsys: pytest.CaptureFixture[str], model: None, store_granted: None
+) -> list[tuple[int, str, str | None]]:
+    """The sample seeded and masked under the store's grant; its rows."""
+    from app.models import ImageMask
+
+    _run(capsys, "--sandbox", sandbox, "seed", "--sample", str(SAMPLE))
+    _run(capsys, "--sandbox", sandbox, "run", "--apply")
+    rows = sorted((r.id, r.status, r.reason) for r in _rows(sandbox, ImageMask))
+    assert [s for _, s, _ in rows].count("ok") > 2
+    return rows
+
+
+def _mask_rows(sandbox: str) -> list[tuple[int, str, str | None]]:
+    from app.models import ImageMask
+
+    return sorted((r.id, r.status, r.reason) for r in _rows(sandbox, ImageMask))
+
+
+class TestReevaluateRefusals:
+    """SHOW-404 B1: ``masks reevaluate`` judges by MASK_STORE_GRANTS. With no
+    granted domain it refuses before it reads anything (exit 2); a store
+    dropped, emptied or misspelled is caught by the withdrawal limit after
+    the judgment and before the first write (exit 1, nothing written);
+    ``--allow-withdrawals N`` lifts the limit for one run, up to N, and says
+    so on stderr and in the log."""
+
+    @pytest.mark.parametrize("value", [None, "{}", "null", '{"example-store": []}'])
+    @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+    def test_no_granted_domain_is_refused_before_anything_is_read(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        settled: list[tuple[int, str, str | None]],
+        value: str | None,
+        apply: bool,
+    ) -> None:
+        if value is None:
+            monkeypatch.delenv("MASK_STORE_GRANTS")
+        else:
+            monkeypatch.setenv("MASK_STORE_GRANTS", value)
+        get_settings.cache_clear()
+        opened: list[object] = []
+        monkeypatch.setattr(cli, "open_stores", lambda *a: opened.append(a))
+        argv = ["--sandbox", sandbox, "reevaluate", *(["--apply"] if apply else [])]
+        assert cli.main(argv) == 2
+        assert "MASK_STORE_GRANTS names no store domain" in _refusal(capsys)
+        assert opened == []
+        assert _mask_rows(sandbox) == settled
+
+    @pytest.mark.parametrize(
+        "grants",
+        [{"other": ["other.test"]}, {"example-store": [], "other": ["other.test"]},
+         {"example-stor": ["example-store.test"]}],
+        ids=["dropped", "emptied", "misspelled"],
+    )  # fmt: skip
+    @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+    def test_a_store_missing_from_the_grants_hits_the_limit(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        settled: list[tuple[int, str, str | None]],
+        grants: dict[str, list[str]],
+        apply: bool,
+    ) -> None:
+        monkeypatch.setenv("MASK_STORE_GRANTS", json.dumps(grants))
+        get_settings.cache_clear()
+        argv = ["--sandbox", sandbox, "reevaluate", *(["--apply"] if apply else [])]
+        code = cli.main(argv)
+        out = capsys.readouterr()
+        lines = [json.loads(x) for x in out.out.splitlines()]
+        end = lines[-1]
+        judged = len([s for _, s, _ in settled if s in ("ok", "withdrawn")])
+        assert code == 1
+        assert (end["code"], end["exit"], end["withdrawn"], end["restored"]) == ("error", 1, 0, 0)
+        assert end["stopped"] == f"1 withdrawals is more than 1 % of the {judged} rows judged"
+        assert [x for x in lines if x["event"] == "app.withdrawn"] == []
+        assert out.err == ""
+        assert _mask_rows(sandbox) == settled
+
+    @pytest.mark.parametrize(("allowed", "code"), [("1", 0), ("0", 1)], ids=["at", "left-on"])
+    def test_an_allowance_is_printed_logged_and_allows_that_many_only(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        settled: list[tuple[int, str, str | None]],
+        allowed: str,
+        code: int,
+    ) -> None:
+        monkeypatch.setenv("MASK_STORE_GRANTS", json.dumps({"other": ["other.test"]}))
+        get_settings.cache_clear()
+        argv = ["--sandbox", sandbox, "reevaluate", "--apply", "--allow-withdrawals", allowed]
+        assert cli.main(argv) == code
+        out = capsys.readouterr()
+        lines = [json.loads(x) for x in out.out.splitlines()]
+        assert f"--allow-withdrawals {allowed}" in out.err
+        (allowance,) = (x for x in lines if x["event"] == "app.withdrawal_allowance")
+        assert (allowance["level"], allowance["allowed"]) == ("warn", int(allowed))
+        end = lines[-1]
+        assert end["withdrawn"] == (1 if code == 0 else 0)
+        assert (_mask_rows(sandbox) == settled) == (code == 1)
+
+    def test_a_negative_allowance_is_refused(
+        self, sandbox: str, capsys: pytest.CaptureFixture[str], store_granted: None
+    ) -> None:
+        argv = ["--sandbox", sandbox, "reevaluate", "--allow-withdrawals", "-1"]
+        assert cli.main(argv) == 2
+        assert "--allow-withdrawals must be 0 or more" in _refusal(capsys)
+
+    def test_the_allowance_belongs_to_reevaluate_only(self) -> None:
+        with pytest.raises(SystemExit):
+            cli.main(["revoke-store", "shop", "--allow-withdrawals", "1"])
 
 
 class TestStoreRevocation:
