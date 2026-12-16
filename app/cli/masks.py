@@ -349,7 +349,12 @@ def _reevaluate(
         return run.item(batch, name="item.batch", attributes={"fc.batch": index})
 
     report = reevaluate_masks(db, dry_run=not args.apply, batch_scope=scope)
-    return {**report, "withdrawn": len(report["withdrawn"]), "restored": len(report["restored"])}
+    return {
+        **report,
+        "withdrawn": len(report["withdrawn"]),
+        "restored": len(report["restored"]),
+        "errors": len(report["errors"]),
+    }
 
 
 def _command(
@@ -386,8 +391,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def body(run: telemetry.JobRun) -> int:
         name_connections(SERVICE, args.command, run.run_id)  # MEDIADB (U8)
-        summary.update(report_lines(log, _command(args, run, log)))
-        return 0
+        result = _command(args, run, log)
+        summary.update(report_lines(log, result))
+        return 1 if result.get("errors") else 0  # SHOW-404 B2: an unjudged row fails the run
 
     try:
         return telemetry.run_job(

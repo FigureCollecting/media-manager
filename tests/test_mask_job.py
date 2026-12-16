@@ -2304,6 +2304,7 @@ class TestReevaluate:
             "withdrawn": [first.source_sha256],
             "restored": [],
             "unchanged": 1,
+            "errors": [],
         }
         db_session.commit()  # a dry run left nothing behind to commit
         db_session.refresh(first)
@@ -2351,7 +2352,7 @@ class TestReevaluate:
 
     @pytest.mark.parametrize("error", ["RuntimeError", "IntegrityError"])
     @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
-    def test_a_judgment_that_raises_withdraws_that_row_and_the_rest_are_judged(
+    def test_a_judgment_that_raises_leaves_that_row_and_is_counted(
         self,
         db_session: Session,
         store: LocalObjectStore,
@@ -2359,8 +2360,9 @@ class TestReevaluate:
         dry_run: bool,
         error: str,
     ) -> None:
-        """Fail closed, one row at a time: a row whose judgment raises is
-        withdrawn (reason: the exception's class), and the batch goes on."""
+        """SHOW-404 B2: a database error is no judgment. The row whose
+        judgment raises stays as it is, is counted under ``errors``, and the
+        rest of the batch is judged."""
         from app.workers.mask_job import reevaluate_masks
 
         first, second = self._settle_two(db_session, store)
@@ -2375,11 +2377,11 @@ class TestReevaluate:
 
         monkeypatch.setattr(mask_job, "mask_refusal", refusal)
         report = reevaluate_masks(db_session, dry_run=dry_run)
-        assert (report["withdrawn"], report["unchanged"]) == ([first.source_sha256], 1)
+        assert (report["withdrawn"], report["unchanged"]) == ([], 1)
+        assert report["errors"] == [first.source_sha256]
         db_session.refresh(first)
         db_session.refresh(second)
-        expected = ("ok", None) if dry_run else ("withdrawn", error)
-        assert (first.status, first.reason) == expected
+        assert (first.status, first.reason) == ("ok", None)
         assert (second.status, second.reason) == ("ok", None)
 
     def test_a_malformed_origin_withdraws_only_its_mask(
@@ -2418,7 +2420,13 @@ class TestReevaluate:
         before = [(r.status, r.reason) for r in _masks(db_session)]
         assert sorted(before) == [("held", "full_frame"), ("ineligible", "user_photo")]
         report = reevaluate_masks(db_session, dry_run=False)
-        assert report == {"dry_run": False, "withdrawn": [], "restored": [], "unchanged": 0}
+        assert report == {
+            "dry_run": False,
+            "withdrawn": [],
+            "restored": [],
+            "unchanged": 0,
+            "errors": [],
+        }
         assert [(r.status, r.reason) for r in _masks(db_session)] == before
 
     def test_the_task_defaults_to_a_dry_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
