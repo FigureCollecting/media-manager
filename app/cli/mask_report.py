@@ -2,7 +2,7 @@
 
     python -m app.cli.mask_report [--dry-run] [--spine-url URL] [--batch-size N]
         [--lease-seconds S] [--deadline-seconds S] [--max-attempts N] [--restart]
-        [--sandbox DIR]
+        [--sandbox DIR] [--allow-withdrawals N]
 
 Runs in the cluster as the ``mm-report`` Job (namespace ``media``, service
 account ``media-report``): it reads the media DB (``DATABASE_URL``) and calls
@@ -17,6 +17,15 @@ unfinished run and starts over (by default an unfinished run is resumed
 after its cursor). ``--sandbox DIR`` reads ``DIR/masks.db`` (SQLite) instead
 of DATABASE_URL.
 
+SHOW-404 B1: the replay judges every mask by MASK_STORE_GRANTS, as the
+origin does, so it refuses to run (exit 2, nothing read or sent) when the
+grants name no store domain (missing, empty, ``{}`` or ``null``). The
+withdrawals of its own judgment are held to the end of the run and sent
+only under the withdrawal limit (app.workers.withdrawal_limit: 500, or 1 %
+of the masks judged); over it, none is sent (``app.withdrawal_limit`` says
+why, exit 1). ``--allow-withdrawals N`` allows up to N for this one run,
+printed on stderr and logged (``app.withdrawal_allowance``, warn).
+
 Output (LG-U11): the estate's log line on stdout (app.telemetry), one run =
 one root span. ``job.start``; one line per replay event, ``event`` being
 ``app.plan``, ``app.resume``, ``app.would_send`` (dry run), ``app.batch``
@@ -30,8 +39,9 @@ spine's rpc.in lines are in that batch's trace. Every line carries run_id.
 
 Exit status: 0 done; 1 done, but something did not land in this run or an
 earlier attempt of it (a refusal, a value not sent, a mask with no public
-object, or a mask whose derivative this run reported and the spine still
-does not have); 2 bad arguments (nothing ran); 3 stopped, resumable: run it
+object, a mask whose derivative this run reported and the spine still
+does not have, or withdrawals held back by the withdrawal limit; a dry run
+over the limit too); 2 bad arguments or no granted store domain (nothing ran); 3 stopped, resumable: run it
 again (a spine that ignores the origin filter stops it too). A mask whose
 copy's originals the spine has no depiction for is an ``orphan`` (named in
 the batch line), not a failure.
@@ -41,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -60,6 +71,8 @@ from ..spine.media_client import (
 from ..spine.replay import ReplayConfig, run_replay
 from ..telemetry.db import name_connections
 from ..telemetry.events import EventLines
+from ..workers.mask_policy import require_store_grants
+from ..workers.withdrawal_limit import MAX_WITHDRAWAL_PERCENT, MAX_WITHDRAWALS, WithdrawalLimit
 
 EXIT_USAGE = 2
 SERVICE = "mm-report"
@@ -92,6 +105,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-attempts", type=int, default=5, help="per call, retries included")
     p.add_argument("--restart", action="store_true", help="abandon an unfinished run")
     p.add_argument("--sandbox", help="read DIR/masks.db (SQLite) instead of DATABASE_URL")
+    p.add_argument(
+        "--allow-withdrawals",
+        type=int,
+        metavar="N",
+        help=(
+            "this run only: allow up to N withdrawals of the run's own judgment, instead of "
+            f"the limit of {MAX_WITHDRAWALS} or {MAX_WITHDRAWAL_PERCENT} %% of the masks judged "
+            "(read N from a dry run first)"
+        ),
+    )
     return p
 
 
@@ -99,19 +122,31 @@ def _run(args: argparse.Namespace, emit: EventLines, run: telemetry.JobRun) -> i
     name_connections(SERVICE, "replay", run.run_id)  # MEDIADB (U8): pg_stat_activity's name
     url = args.spine_url or os.environ.get("SPINE_MEDIA_URL", "")
     try:
+        # SHOW-404 B1: judge by no grants at all and every store mask is
+        # withdrawn while the origin pods may still serve it
+        require_store_grants()
+        limit = WithdrawalLimit(allowed=args.allow_withdrawals)
         config = ReplayConfig(
             batch_size=args.batch_size,
             lease_seconds=args.lease_seconds,
             dry_run=args.dry_run,
             restart=args.restart,
+            withdrawal_limit=limit,
         )
         policy = RetryPolicy(max_attempts=args.max_attempts)
         if not args.deadline_seconds > 0:
             raise ValueError("--deadline-seconds must be above 0")
         if not args.dry_run:
             target_from_url(url)
-    except ValueError as exc:
+    except ValueError as exc:  # GrantsMissing included
         raise Refused(f"mask_report: {exc}") from exc
+    if limit.allowed is not None:
+        text = (
+            f"mask_report: --allow-withdrawals {limit.allowed}: the withdrawal limit is lifted "
+            f"for this run, up to {limit.allowed} withdrawals"
+        )
+        print(text, file=sys.stderr)
+        emit.log.warn(text, event="app.withdrawal_allowance", allowed=limit.allowed)
 
     channels: list[grpc.Channel] = []
 

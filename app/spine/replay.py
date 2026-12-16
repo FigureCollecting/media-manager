@@ -65,6 +65,16 @@ PER BATCH of at most 200 originals, in sha order:
      ``spine_mask_withdrawals`` BEFORE the call.
 A last TAIL batch carries the copies no original planned (dead copies): their
 withdrawals only.
+UNDER A WITHDRAWAL LIMIT (``ReplayConfig.withdrawal_limit``; mm-report always
+sets one, SHOW-404 B1), a withdrawal of the run's OWN judgment (an ``ok`` row
+the origin refuses now) is held instead of sent in step 5. After the tail, a
+last WITHDRAWALS step checks the held ones against the limit (of the mask
+bytes judged with an ok row): under it, they are sent as in step 5; over
+it, none is, counted as ``WithdrawMask.refused.withdrawal_limit`` (exit 1).
+A ``withdrawn`` row is reevaluate's decision, limited there: sent in its
+batch as before. A run that stops before the step sends none of the held
+ones; its rerun covers only the batches after the cursor, so those wait for
+the next full run (reevaluate withdraws their rows meanwhile).
 
 IDEMPOTENT AND RESUMABLE. Every call is retry-safe by contract, so a rerun
 stores nothing new. The run ledger is ``spine_report_runs``: the cursor is
@@ -116,6 +126,7 @@ from ..workers.grounding import AlphaGrounding
 from ..workers.mask import MASK_PIPELINE_VERSION
 from ..workers.mask_policy import Revoked
 from ..workers.mask_seed import CLEAN_PIPELINE_VERSION
+from ..workers.withdrawal_limit import WithdrawalLimit
 from . import messages as msg
 from .field_rules import MAX_ORIGIN_FILTER, FieldRefused
 from .media_client import DEFAULT_LEASE_SECONDS, SpineCallError, SpineMediaClient, Verdict
@@ -176,6 +187,9 @@ class Plan:
     published: set[str] = field(default_factory=set)
     #: ok rows with mask bytes the index counted (the plan line; judged per batch)
     ok_mask_rows: int = 0
+    #: the mask bytes judged so far with an ok row (every load: the share the
+    #: withdrawal limit is taken of)
+    judged: int = 0
     reports: dict[str, list[msg.MaskRecord]] = field(default_factory=dict)
     withdrawals: dict[str, list[Withdrawal]] = field(default_factory=dict)
     #: every copy with a mask row (live or not)
@@ -223,6 +237,7 @@ class Plan:
         bytes are published while any copy may carry them. Nothing is caught
         here: a judgment that raises ends the run."""
         verdicts = dict(publication.mask_judgments(db, mask_sha256, None, revoked))
+        self.judged += bool(verdicts)
         if None in verdicts.values():
             self.published.add(mask_sha256)
         return verdicts
@@ -418,6 +433,8 @@ class Batch:
     origins: list[str]
     copies_due: list[str]
     tail: bool = False
+    #: the last step of a run under a withdrawal limit: its held withdrawals
+    withdrawals: bool = False
 
 
 def make_batches(plan: Plan, *, size: int, after: str | None = None) -> list[Batch]:
@@ -457,6 +474,9 @@ class ReplayConfig:
     dry_run: bool = False
     restart: bool = False
     pipeline_version: str = CLEAN_PIPELINE_VERSION
+    #: SHOW-404 B1: None sends every withdrawal in its batch; mm-report always
+    #: passes one (app.cli.mask_report)
+    withdrawal_limit: WithdrawalLimit | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= self.batch_size <= MAX_ORIGIN_FILTER:
@@ -515,6 +535,7 @@ class _BatchReport:
             "run": run_id,
             "batch": self.batch.index,
             "tail": self.batch.tail,
+            "withdrawals": self.batch.withdrawals,
             "origins": len(self.batch.origins),
             "copies_due": len(self.batch.copies_due),
             "leased": self.leased,
@@ -568,6 +589,9 @@ class _Run:
     #: due: dropped once they are, so the run holds no more as it passes
     landed: set[str] = field(default_factory=set)
     withdrawn_now: set[str] = field(default_factory=set)
+    #: SHOW-404 B1: the withdrawals of the run's own judgment, held for the
+    #: end of the run under a withdrawal limit (by mask bytes)
+    held: dict[str, Withdrawal] = field(default_factory=dict)
 
     # ----- one call, counted -------------------------------------------------
 
@@ -742,34 +766,56 @@ class _Run:
                 self.db.delete(sent)
                 self.db.commit()
 
+    def _holds(self, w: Withdrawal) -> bool:
+        """Under a withdrawal limit, a withdrawal of the run's own judgment
+        (an ok row the origin refuses now) is held for the end of the run."""
+        if self.config.withdrawal_limit is None or w.withdrawn_at is not None:
+            return False
+        self.held.setdefault(w.mask_sha256, w)
+        return True
+
     def _withdrawals(self, report: _BatchReport, copy: str) -> None:
+        for w in self.plan.withdrawals_for(copy):
+            if not self._holds(w):
+                self._withdraw(report, w)
+
+    def send_held(self, report: _BatchReport) -> str | None:
+        """Send the held withdrawals (the run is under its limit). Returns why
+        the run must stop (None: they were all sent)."""
+        try:
+            for w in self.held.values():
+                self._withdraw(report, w)
+        except _Stop as stop:
+            return str(stop)
+        return None
+
+    def _withdraw(self, report: _BatchReport, w: Withdrawal) -> None:
         assert self.client is not None
         client = self.client
-        for w in self.plan.withdrawals_for(copy):
-            if w.mask_sha256 in self.withdrawn_now:
-                continue
-            at = w.withdrawn_at or self.started
-            try:
-                built = msg.withdrawal(w.mask_sha256, reason=w.reason, withdrawn_at=at)
-            except FieldRefused as exc:
-                self._local(report, exc)
-                continue
-            self._local_warnings(report, built.warnings)
-            if self.db.get(SpineMaskWithdrawal, w.mask_sha256) is None:
-                self.db.add(
-                    SpineMaskWithdrawal(
-                        mask_sha256=w.mask_sha256,
-                        reason=built.message.reason,
-                        withdrawn_at=at,
-                        sent_at=self.now(),
-                    )
+        if w.mask_sha256 in self.withdrawn_now:
+            return
+        at = w.withdrawn_at or self.started
+        try:
+            built = msg.withdrawal(w.mask_sha256, reason=w.reason, withdrawn_at=at)
+        except FieldRefused as exc:
+            self._local(report, exc)
+            return
+        self._local_warnings(report, built.warnings)
+        if self.db.get(SpineMaskWithdrawal, w.mask_sha256) is None:
+            self.db.add(
+                SpineMaskWithdrawal(
+                    mask_sha256=w.mask_sha256,
+                    reason=built.message.reason,
+                    withdrawn_at=at,
+                    sent_at=self.now(),
                 )
-                self.db.commit()
-            ack = self._send(report, "WithdrawMask", partial(client.withdraw_mask, built.message))
-            if ack is not None:
-                report.rpc["WithdrawMask"]["stored"] += ack.stored
-                report.rpc["WithdrawMask"]["matched"] += ack.matched
-                self.withdrawn_now.add(w.mask_sha256)
+            )
+            self.db.commit()
+        ack = self._send(report, "WithdrawMask", partial(client.withdraw_mask, built.message))
+        if ack is not None:
+            report.rpc["WithdrawMask"]["stored"] += ack.stored
+            report.rpc["WithdrawMask"]["matched"] += ack.matched
+            self.withdrawn_now.add(w.mask_sha256)
 
     # ----- a batch ------------------------------------------------------------
 
@@ -829,8 +875,14 @@ class _Run:
                 if self.db.get(SpineMaskWithdrawal, mask.mask_sha256) is not None:
                     would("WithdrawMask", mask_sha256=mask.mask_sha256, restore=True)
             for w in self.plan.withdrawals_for(copy):
-                would("WithdrawMask", mask_sha256=w.mask_sha256, restore=False, reason=w.reason)
+                if not self._holds(w):
+                    would("WithdrawMask", mask_sha256=w.mask_sha256, restore=False, reason=w.reason)
         return report
+
+    def would_send_held(self, index: int) -> None:
+        for w in self.held.values():
+            self.emit({"event": "would_send", "batch": index, "rpc": "WithdrawMask",
+                       "mask_sha256": w.mask_sha256, "restore": False, "reason": w.reason})  # fmt: skip
 
 
 def _open_ledger(
@@ -961,7 +1013,49 @@ def run_replay(
     for batch in batches:
         if item(batch.index, partial(one, batch)) is not None:
             return EXIT_STOPPED
+    over_limit = False
+    if config.withdrawal_limit is not None:
+        step = Batch(len(batches), [], [], withdrawals=True)
+        limit = config.withdrawal_limit
+        why = limit.refusal(len(run.held), plan.judged)
+        over_limit = why is not None
+        emit(
+            {
+                "event": "withdrawal_limit",
+                "run": ledger.id if ledger else None,
+                "dry_run": config.dry_run,
+                "withdrawals": len(run.held),
+                "judged": plan.judged,
+                "allowed": limit.allowed,
+                "refused": why,
+            }
+        )
+
+        def held() -> int | None:
+            if config.dry_run:
+                if why is None:
+                    run.would_send_held(step.index)
+                return None
+            assert ledger is not None
+            report = _BatchReport(step)
+            stop = None
+            if why is None:
+                stop = run.send_held(report)
+            else:  # nothing sent: counted, so the run ends 1
+                report.rpc["WithdrawMask"]["refused"]["withdrawal_limit"] += len(run.held)
+            ledger.counts = dict(Counter(ledger.counts) + report.flat())
+            emit(report.line(ledger.id))
+            db.commit()
+            if stop is not None:
+                emit({"event": "stopped", "run": ledger.id, "batch": step.index, "why": stop})
+                return EXIT_STOPPED
+            return None
+
+        if item(step.index, held) is not None:
+            return EXIT_STOPPED
     code = EXIT_REFUSED if ledger is not None and _failed(ledger.counts) else EXIT_DONE
+    if config.dry_run and over_limit:
+        code = EXIT_REFUSED
     if ledger is not None:
         ledger.status, ledger.finished_at = "done", now()
         db.commit()
