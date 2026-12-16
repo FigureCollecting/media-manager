@@ -9,7 +9,7 @@
                                                 [--isnet-anime PATH]
                                                 [--report FILE]
     python -m app.cli.masks [--sandbox DIR] report --batch ID
-    python -m app.cli.masks [--sandbox DIR] reevaluate [--apply]
+    python -m app.cli.masks [--sandbox DIR] reevaluate [--apply] [--allow-withdrawals N]
     python -m app.cli.masks [--sandbox DIR] revoke-store SOURCE [--apply]
     python -m app.cli.masks [--sandbox DIR] restore-store SOURCE [--apply] [--backend ...]
     python -m app.cli.masks [--sandbox DIR] official-gallery --worklist FILE [--worklist FILE ...]
@@ -31,7 +31,18 @@ and clears the ``ineligible`` row of each copy the full judgment now allows,
 so the next mask run mints it (app.workers.gallery_rejudge); its work lists
 come from ``mask_batch sql official-gallery-worklist``; a dry run unless
 ``--apply``.
-Exit status: 0 done, 2 refused (nothing was changed by the refused step).
+``reevaluate`` (SHOW-404) refuses to run when MASK_STORE_GRANTS names no
+store domain (missing, empty, ``{}`` or ``null``). It judges every row
+before it writes any, and writes nothing when the run would withdraw more
+than 500 masks or more than 1 % of the rows it judged (a store dropped,
+emptied or misspelled in the grants); ``--allow-withdrawals N`` allows up
+to N for that one run (read N from a dry run), and is printed on stderr and
+logged (``app.withdrawal_allowance``). Five judgments in a row that raise
+stop it.
+Exit status: 0 done; 1 ``reevaluate`` did not do it all: rows it could not
+judge (``errors``), or it stopped (``stopped`` says why: errors in a row, or
+the withdrawal limit, which writes nothing); 2 refused (nothing was changed
+by the refused step).
 
 Output (LG-U11): the estate's log lines on stdout, one run = one root span
 (app.telemetry): job.start; one line per record of the report (``app.items``
@@ -39,8 +50,10 @@ per masked image, ``app.withdrawn`` / ``app.restored`` per mask ...); then
 job.end carrying the rest of the report (counts, grounding ranges as one-line
 JSON) and ``exit``. ``reevaluate`` judges its rows in batches, each an ITEM
 (fc-shared's job model: a new root trace linked to the run) holding that
-batch's withdrawn/restored lines and an ``app.reevaluate_batch`` line; its
-job.end carries the counts. Every line carries run_id. A refusal is job.end's
+batch's ``app.reevaluate_batch`` line (what it judged: to_withdraw,
+to_restore, unchanged, errors); the withdrawn/restored lines are written by
+the run once the rows are; its job.end carries the counts, and code error
+when the exit status is not 0. Every line carries run_id. A refusal is job.end's
 err. ``run --report FILE`` still writes the whole report as one JSON document.
 """
 
@@ -49,6 +62,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -66,7 +80,7 @@ from ..telemetry.events import report_lines
 from ..workers.basekept import BaseKeptMattingBackend
 from ..workers.gallery_rejudge import GalleryCapture, rejudge_official_gallery
 from ..workers.mask_job import reevaluate_masks, restore_store, revoke_store, run_mask_batch
-from ..workers.mask_policy import ImageOrigin
+from ..workers.mask_policy import GrantsMissing, ImageOrigin, require_store_grants
 from ..workers.mask_seed import seed_clean_image
 from ..workers.matting import (
     BiRefNetMattingBackend,
@@ -75,6 +89,7 @@ from ..workers.matting import (
     StubMattingBackend,
     get_matting_backend,
 )
+from ..workers.withdrawal_limit import MAX_WITHDRAWAL_PERCENT, MAX_WITHDRAWALS, WithdrawalLimit
 from .mask_batch import read_worklists
 
 #: Grounding fields summarised as [min, max] over a run's measured masks.
@@ -290,6 +305,16 @@ def _parser() -> argparse.ArgumentParser:
         "reevaluate", help="withdraw or restore published masks (dry run by default)"
     )
     ree.add_argument("--apply", action="store_true", help="store the changes (default: dry run)")
+    ree.add_argument(
+        "--allow-withdrawals",
+        type=int,
+        metavar="N",
+        help=(
+            "this run only: allow up to N withdrawals, instead of the limit of "
+            f"{MAX_WITHDRAWALS} or {MAX_WITHDRAWAL_PERCENT} %% of the rows judged "
+            "(read N from a dry run first)"
+        ),
+    )
 
     revoke = sub.add_parser(
         "revoke-store", help="withdraw every mask of one source (dry run by default)"
@@ -333,28 +358,33 @@ SERVICE = "media-masks"
 
 
 def _reevaluate(
-    db: Session, args: argparse.Namespace, run: telemetry.JobRun, log: telemetry.Logger
+    db: Session,
+    args: argparse.Namespace,
+    run: telemetry.JobRun,
+    log: telemetry.Logger,
+    limit: WithdrawalLimit,
 ) -> dict[str, Any]:
-    """Each batch of rows is an item of the run: its records and its line in its own trace."""
+    """Each batch of rows is an item of the run: its line in its own trace,
+    with what it judged. The writes come after every row is judged (SHOW-404
+    B1): the masks withdrawn and restored are lines of the run."""
 
     def scope(index: int, judge: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         def batch() -> dict[str, Any]:
             part = judge()
-            records = {"withdrawn": part["withdrawn"], "restored": part["restored"]}
-            counts = report_lines(log, records)
-            log.info("", event="app.reevaluate_batch", batch=index, **counts,
-                     unchanged=part["unchanged"])  # fmt: skip
+            log.info("", event="app.reevaluate_batch", batch=index,
+                     to_withdraw=len(part["withdrawn"]), to_restore=len(part["restored"]),
+                     unchanged=part["unchanged"], errors=len(part["errors"]))  # fmt: skip
             return part
 
         return run.item(batch, name="item.batch", attributes={"fc.batch": index})
 
-    report = reevaluate_masks(db, dry_run=not args.apply, batch_scope=scope)
-    return {
-        **report,
-        "withdrawn": len(report["withdrawn"]),
-        "restored": len(report["restored"]),
-        "errors": len(report["errors"]),
-    }
+    report = reevaluate_masks(db, dry_run=not args.apply, batch_scope=scope, limit=limit)
+    counts = {}
+    for name in ("withdrawn", "restored"):
+        for sha in report[name]:
+            log.info("", event=f"app.{name}", value=sha)
+        counts[name] = len(report[name])
+    return {**report, **counts, "errors": len(report["errors"])}
 
 
 def _command(
@@ -366,14 +396,15 @@ def _command(
         active = chosen or get_matting_backend()
         if args.apply and not active.publishes_masks:
             raise Refused(f"backend {active.name!r} is not a mask model: dry run only")
+    limit = _withdrawal_limit(args, log) if args.command == "reevaluate" else None
     db, store = open_stores(args.sandbox)
     try:
         if args.command == "seed":
             return _seed(db, store, args.sample)
         if args.command == "run":
             return _run(db, store, args)
-        if args.command == "reevaluate":
-            return _reevaluate(db, args, run, log)
+        if limit is not None:
+            return _reevaluate(db, args, run, log, limit)
         if args.command in ("revoke-store", "restore-store"):
             return _store_command(db, store, args)
         if args.command == "official-gallery":
@@ -381,6 +412,25 @@ def _command(
         return _report(db, args.batch)
     finally:
         db.close()
+
+
+def _withdrawal_limit(args: argparse.Namespace, log: telemetry.Logger) -> WithdrawalLimit:
+    """SHOW-404 B1, before anything is read: refuse grants with no store
+    domain; the run's withdrawal limit, and the operator's allowance, which
+    is printed (stderr) and logged (warn) whenever it is given."""
+    try:
+        require_store_grants()
+        limit = WithdrawalLimit(allowed=args.allow_withdrawals)
+    except (GrantsMissing, ValueError) as exc:
+        raise Refused(str(exc)) from exc
+    if limit.allowed is not None:
+        text = (
+            f"masks reevaluate: --allow-withdrawals {limit.allowed}: the withdrawal limit is "
+            f"lifted for this run, up to {limit.allowed} withdrawals"
+        )
+        print(text, file=sys.stderr)
+        log.warn(text, event="app.withdrawal_allowance", allowed=limit.allowed)
+    return limit
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -393,11 +443,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         name_connections(SERVICE, args.command, run.run_id)  # MEDIADB (U8)
         result = _command(args, run, log)
         summary.update(report_lines(log, result))
-        return 1 if result.get("errors") else 0  # SHOW-404 B2: an unjudged row fails the run
+        # SHOW-404: an unjudged row, a stopped run or the withdrawal limit fails the run
+        return 1 if result.get("errors") or result.get("stopped") else 0
 
     try:
         return telemetry.run_job(
-            f"masks-{args.command}", body, logger=log, counts=lambda code: {**summary, "exit": code}
+            f"masks-{args.command}",
+            body,
+            logger=log,
+            counts=lambda code: {**summary, "exit": code},
+            ok=lambda code: code == 0,  # job.end says error (at warn) when the run failed
         )
     except Refused:
         return 2  # job.end says why (err)

@@ -2305,6 +2305,7 @@ class TestReevaluate:
             "restored": [],
             "unchanged": 1,
             "errors": [],
+            "stopped": None,
         }
         db_session.commit()  # a dry run left nothing behind to commit
         db_session.refresh(first)
@@ -2426,6 +2427,7 @@ class TestReevaluate:
             "restored": [],
             "unchanged": 0,
             "errors": [],
+            "stopped": None,
         }
         assert [(r.status, r.reason) for r in _masks(db_session)] == before
 
