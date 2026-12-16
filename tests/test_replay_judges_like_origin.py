@@ -606,3 +606,51 @@ def test_the_plan_line_counts_the_ok_rows_it_will_judge(db_session: Session) -> 
     assert plan_line["ok_mask_rows"] == 2 and "published_masks" not in plan_line
     would = [(line["rpc"], line.get("reason")) for line in lines if line["event"] == "would_send"]
     assert ("WithdrawMask", "no_origin") in would and ("WithdrawMask", "store_revoked") in would
+
+
+def test_shared_bytes_refused_for_different_reasons_carry_each_rows_own_reason(
+    db_session: Session,
+) -> None:
+    """CHAL1 SHOULD 3 (survivor 1): one mask's bytes on two copies, both
+    refused, each for its own reason (no origin left; a collector's photo).
+    Each copy's withdrawal names its own row's refusal, never the first
+    row's."""
+    x = seed_copy(db_session, "x", masks=(("mask-v1", "ok", "shared"),), origins=False)
+    y = seed_copy(db_session, "y", masks=(("mask-v1", "ok", "shared"),), origins=False)
+    image = db_session.execute(select(Image).where(Image.sha256 == y["origin"])).scalar_one()
+    db_session.add(FigureGallery(figure_id="fy", source_url=PIC, image_id=image.id, source="mfc"))
+    db_session.commit()
+    plan = rp.load_plan(db_session, details=False)
+    plan.load(db_session, [x["clean"], y["clean"]])
+    assert plan.published == set()
+    reasons = {
+        copy: [(w.mask_sha256, w.reason) for w in plan.withdrawals_for(copy)]
+        for copy in (x["clean"], y["clean"])
+    }
+    assert reasons == {
+        x["clean"]: [(x["masks"][0], "no_origin")],
+        y["clean"]: [(y["masks"][0], "user_photo")],
+    }
+
+
+def test_an_ok_row_missing_from_its_judgment_is_never_reported(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CHAL1 SHOULD 3 (survivor 3): the batch reads its ok rows, then judges
+    their bytes; a row that stopped being ok in between (withdrawn by
+    reevaluate, held) is not in the judgment. It is never reported, and its
+    bytes, served by no row, are withdrawn with no reason recorded."""
+    a = seed_copy(db_session, "a", masks=(("mask-v1", "ok", "ma"),))
+    real = publication.mask_judgments
+
+    def changed_meanwhile(db: Session, mask_sha256: str, *args: Any, **kwargs: Any) -> Any:
+        return iter(()) if mask_sha256 == a["masks"][0] else real(db, mask_sha256, *args, **kwargs)
+
+    monkeypatch.setattr(publication, "mask_judgments", changed_meanwhile)
+    plan = rp.load_plan(db_session, details=False)
+    plan.load(db_session, [a["clean"]])
+    assert plan.reports_for(a["clean"]) == []
+    assert plan.objectless == {}
+    assert [(w.mask_sha256, w.reason) for w in plan.withdrawals_for(a["clean"])] == [
+        (a["masks"][0], rp.NO_REASON)
+    ]
