@@ -12,6 +12,25 @@ from .models import ServiceClient
 
 logger = logging.getLogger(__name__)
 
+ACCESS = "access"
+REFRESH = "refresh"
+
+# The longest token decode_token reads. Ours are a few hundred bytes; the cap keeps an
+# unauthenticated caller from making the decoder work through megabytes.
+MAX_TOKEN_BYTES = 8192
+
+
+class TokenTooLarge(jwt.InvalidTokenError):
+    """Longer than MAX_TOKEN_BYTES: refused before it is decoded."""
+
+
+class WrongTokenType(jwt.InvalidTokenError):
+    """A refresh token where an access token belongs, or the other way round."""
+
+
+class InvalidScopes(jwt.InvalidTokenError):
+    """The scopes claim is present but not a list of strings."""
+
 
 def create_token(
     settings: Settings,
@@ -19,7 +38,6 @@ def create_token(
     subject: str,
     tenant_id: str | None = None,
     scopes: list[str] | None = None,
-    audience: str | None = None,
     ttl_minutes: int | None = None,
 ) -> str:
     now = dt.datetime.now(dt.UTC)
@@ -28,13 +46,12 @@ def create_token(
         "sub": subject,
         "exp": int(exp.timestamp()),
         "iat": int(now.timestamp()),
+        "type": ACCESS,
     }
     if tenant_id:
         payload["ten"] = tenant_id
     if scopes:
         payload["scopes"] = scopes
-    if audience:
-        payload["aud"] = audience
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
@@ -50,16 +67,35 @@ def create_refresh_token(
         "sub": subject,
         "exp": int(exp.timestamp()),
         "iat": int(now.timestamp()),
-        "type": "refresh",
+        "type": REFRESH,
     }
     if tenant_id:
         payload["ten"] = tenant_id
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def decode_token(settings: Settings, token: str) -> dict[str, Any] | None:
+def decode_token(
+    settings: Settings, token: str, *, token_type: str = ACCESS
+) -> dict[str, Any] | None:
+    """The claims of a sound token of `token_type`, else None (and one log line)."""
     try:
-        return jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+        if len(token) > MAX_TOKEN_BYTES:
+            raise TokenTooLarge
+        if not token.isascii():  # a JWT is base64url and dots; this also stops lone surrogates
+            raise jwt.DecodeError
+        claims: dict[str, Any] = jwt.decode(
+            token,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub"]},
+            leeway=0,
+        )
+        if claims.get("type") != token_type:
+            raise WrongTokenType
+        scopes = claims.get("scopes", [])
+        if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
+            raise InvalidScopes
+        return claims
     except jwt.PyJWTError as e:
         # The class names the reason; the message can echo token content (a header value).
         logger.warning("jwt_decode_failed", extra={"error": type(e).__name__})
@@ -75,13 +111,14 @@ def issue_dev_token(
     aud: str | None = None,
 ) -> str:
     if aud and aud.startswith("service:"):
-        # service token with scopes looked up from DB
+        # service token with scopes looked up from DB. `aud` only selects this path:
+        # the token carries no aud claim, which decode_token would refuse.
         name = aud.split(":", 1)[1]
         svc = db.query(ServiceClient).filter(ServiceClient.name == name).one_or_none()
         scopes = []
         if svc and svc.scopes:
             scopes = [s.strip() for s in svc.scopes.split(" ") if s.strip()]
-        return create_token(settings, subject=f"service:{name}", audience=aud, scopes=scopes)
+        return create_token(settings, subject=f"service:{name}", scopes=scopes)
     # user token
     if not user_id:
         raise ValueError("user_id required for user tokens")

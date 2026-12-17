@@ -26,9 +26,10 @@ def get_auth_ctx(request: Request) -> AuthCtx | None:
     payload = decode_token(settings, token)
     if not payload:
         return None
-    sub = str(payload.get("sub"))
+    # decode_token guarantees a string sub and scopes that are a list of strings.
+    sub: str = payload["sub"]
     ten = payload.get("ten")
-    scopes = payload.get("scopes") or []
+    scopes = payload.get("scopes", [])
     is_service = sub.startswith("service:")
     return AuthCtx(
         subject=sub, tenant_id=ten, is_service=is_service, scopes=list(scopes), safe_mode=safe_mode

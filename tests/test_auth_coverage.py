@@ -1,6 +1,6 @@
 """Tests to raise auth.py coverage to ≥85%.
 
-Covers: token with audience/scopes, expired token decoding, malformed token,
+Covers: no audience, scopes, expired token decoding, malformed token,
 issue_dev_token service path with DB lookup, missing user_id error.
 """
 
@@ -26,15 +26,10 @@ def settings() -> Settings:
 
 
 class TestCreateToken:
-    def test_includes_audience_when_provided(self, settings: Settings) -> None:
-        token = create_token(settings, subject="user1", audience="service:backend")
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=[settings.jwt_algorithm],
-            audience="service:backend",
-        )
-        assert payload["aud"] == "service:backend"
+    def test_mints_no_audience(self, settings: Settings) -> None:
+        """decode_token refuses any aud, so create_token has no way to mint one."""
+        with pytest.raises(TypeError):
+            create_token(settings, subject="user1", audience="service:backend")  # type: ignore[call-arg]
 
     def test_includes_scopes_when_provided(self, settings: Settings) -> None:
         token = create_token(settings, subject="svc", scopes=["assets:read", "assets:write"])
@@ -115,13 +110,8 @@ class TestIssueDevToken:
     def test_service_token_no_db_record(self, settings: Settings, db_session) -> None:
         """Service token for name not in DB gets empty scopes."""
         token = issue_dev_token(db_session, settings, aud="service:unknown")
-        # Decode directly with audience since decode_token doesn't pass audience
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=[settings.jwt_algorithm],
-            audience="service:unknown",
-        )
+        payload = decode_token(settings, token)
+        assert payload is not None
         assert payload["sub"] == "service:unknown"
         assert payload.get("scopes", []) == []
 
@@ -132,12 +122,8 @@ class TestIssueDevToken:
         db_session.flush()
 
         token = issue_dev_token(db_session, settings, aud="service:backend")
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=[settings.jwt_algorithm],
-            audience="service:backend",
-        )
+        payload = decode_token(settings, token)
+        assert payload is not None
         assert payload["sub"] == "service:backend"
         assert set(payload["scopes"]) == {"assets:read", "assets:write"}
 
@@ -148,10 +134,6 @@ class TestIssueDevToken:
         db_session.flush()
 
         token = issue_dev_token(db_session, settings, aud="service:empty-svc")
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=[settings.jwt_algorithm],
-            audience="service:empty-svc",
-        )
+        payload = decode_token(settings, token)
+        assert payload is not None
         assert payload.get("scopes", []) == []
