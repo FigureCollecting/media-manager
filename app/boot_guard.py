@@ -10,9 +10,9 @@ The guard runs when app.main is imported, before uvicorn binds the port, so
 the secret.
 
 "Non-dev" is every environment except development and test, so a new value
-fails closed. One check runs in every environment: JWT_ALGORITHM must be HS256. MM-TENANCY-1 (asymmetric, tenant-pinned tokens) replaces the
-HS256 scheme itself; this only stops the API booting in a state that is unsafe
-under it.
+fails closed. One check runs in every environment: JWT_ALGORITHM must be HS256.
+MM-TENANCY-1 (asymmetric, tenant-pinned tokens) replaces the HS256 scheme itself;
+this only stops the API booting in a state that is unsafe under it.
 """
 
 from __future__ import annotations

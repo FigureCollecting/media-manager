@@ -157,7 +157,9 @@ class TestBootGuardAlgorithm:
     REASON = "JWT_ALGORITHM must be HS256"
 
     @pytest.mark.parametrize("environment", ["development", "test", "production"])
-    @pytest.mark.parametrize("alg", ["HS512", "HS384", "none", "RS256", "ES256", "hs256", ""])
+    @pytest.mark.parametrize(
+        "alg", ["HS512", "HS384", "none", "RS256", "ES256", "hs256", " HS256", "HS256 ", ""]
+    )
     def test_other_algorithms_are_refused(self, environment: str, alg: str) -> None:
         secret = secrets.token_urlsafe(48)
         st = Settings(environment=environment, jwt_secret=secret, jwt_algorithm=alg)  # type: ignore[arg-type]
@@ -314,4 +316,4 @@ class TestServiceTokens:
         payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
         assert "aud" not in payload
         assert (payload["sub"], payload["scopes"]) == ("service:backend", ["assets:read"])
-        assert _get(client, token)[0] != 401
+        assert _get(client, token)[0] == 404
