@@ -20,7 +20,7 @@ ImageHash = "^4.3.1"
 celery = "^5.4.0"
 kombu = ">=5.6.2,<5.7"
 redis = "^5.0.0"
-python-jose = {version = "^3.3.0", extras = ["cryptography"]}
+pyjwt = "^2.15.1"
 pydantic-settings = "^2.4.0"
 python-dotenv = "^1.0.1"
 httpx = "^0.27.0"
@@ -29,12 +29,12 @@ grpcio = "1.84.0"
 protobuf = "7.36.2"
 # Trace ids on every log line (app.telemetry). The SDK pins the same API
 # version, so both move together. No exporter package: nothing leaves the process.
-opentelemetry-api = "1.45.1"
-opentelemetry-sdk = "1.45.1"
+opentelemetry-api = "1.45.2"
+opentelemetry-sdk = "1.45.2"
 
 [tool.poetry.group.dev.dependencies]
-pytest = "^8.3.0"
-pytest-asyncio = "^0.23.0"
+pytest = "~9.0.3"
+pytest-asyncio = "~1.3.0"
 moto = {version = "^5.0.0", extras = ["s3"]}
 fakeredis = "^2.23.2"
 mypy = "^1.10.0"
