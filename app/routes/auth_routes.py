@@ -39,13 +39,13 @@ def refresh_token(
     payload: RefreshTokenRequest,
     settings: Settings = Depends(get_settings),  # noqa: B008
 ) -> RefreshTokenResponse:
-    claims = auth.decode_token(settings, payload.refresh_token)
-    if not claims or claims.get("type") != "refresh":
+    claims = auth.decode_token(settings, payload.refresh_token, token_type=auth.REFRESH)
+    if not claims:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid or expired refresh token"
         )
 
-    subject = claims.get("sub", "")
+    subject = claims["sub"]
     tenant_id = claims.get("ten")
 
     access = auth.create_token(settings, subject=subject, tenant_id=tenant_id)

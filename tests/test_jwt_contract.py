@@ -5,6 +5,10 @@ dependency had another). These tests pin what a caller sees, so the swap is
 visible if it changes anything: tokens minted before the swap still verify,
 every rejected token class still gets the same 401 and body, and a rejection
 log line names the error class only, never the token or the secret.
+
+MM-TOKEN-HARDEN changed some of these on purpose (each case says so): an access
+route takes only type=access, so a token minted before it is refused there, and
+a token without sub or exp is refused.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+import jwt
 import pytest
 from app.auth import create_refresh_token, create_token, decode_token
 from app.config import Settings
@@ -111,10 +116,15 @@ def _rejected(**extra: object) -> dict[str, str]:
         "exp Infinity": _signed(HS, f'{{"sub": "u", "exp": Infinity{tail}}}'),
         "iat Infinity": _signed(HS, f'{{"sub": "u", "exp": {NOW + 600}, "iat": Infinity{tail}}}'),
         "unsigned deeply nested header": f"{_DEEP_HEADER}.e30.x",
+        # Accepted under both libraries until MM-TOKEN-HARDEN; refused since.
+        "missing sub": _signed(HS, claims(sub=None)),
+        "missing exp": _signed(HS, claims(exp=None)),
+        "scopes int": _signed(HS, claims(scopes=5)),
     }
 
 
-REJECTED = _rejected()
+# Each set is a sound token of its route's type in every respect but its named defect.
+REJECTED = _rejected(type="access")
 REJECTED_REFRESH = _rejected(type="refresh")
 
 
@@ -131,24 +141,33 @@ def settings() -> Settings:
 
 
 class TestTokensMintedBeforeTheSwap:
-    def test_a_python_jose_token_verifies(self, settings: Settings) -> None:
-        assert decode_token(settings, JOSE_ACCESS) == JOSE_ACCESS_CLAIMS
+    def test_a_python_jose_token_verifies_but_has_no_type(self, settings: Settings) -> None:
+        """The signature still verifies under PyJWT; since MM-TOKEN-HARDEN an access
+        route takes only type=access, which tokens minted before it lack."""
+        claims = jwt.decode(JOSE_ACCESS, SECRET, algorithms=["HS256"])
+        assert claims == JOSE_ACCESS_CLAIMS
+        assert decode_token(settings, JOSE_ACCESS) is None
 
-    def test_create_token_mints_the_bytes_python_jose_did(self, settings: Settings) -> None:
+    def test_create_token_mints_what_python_jose_did_plus_the_type(
+        self, settings: Settings
+    ) -> None:
         # iat 1797000000 + 38424080 minutes = exp 4102444800: JOSE_ACCESS's claims.
         with patch("app.auth.dt.datetime", dt_at(1797000000)):
             token = create_token(
                 settings, subject="user-1", tenant_id="t1", scopes=["a", "b"], ttl_minutes=38424080
             )
-        assert token == JOSE_ACCESS
+        assert token.split(".")[0] == JOSE_ACCESS.split(".")[0]
+        assert decode_token(settings, token) == {**JOSE_ACCESS_CLAIMS, "type": "access"}
 
     def test_refresh_token_round_trips(self, settings: Settings) -> None:
-        claims = decode_token(settings, create_refresh_token(settings, subject="u", tenant_id="t"))
+        token = create_refresh_token(settings, subject="u", tenant_id="t")
+        claims = decode_token(settings, token, token_type="refresh")
         assert claims is not None
         assert (claims["sub"], claims["ten"], claims["type"]) == ("u", "t", "refresh")
 
     def test_refresh_token_without_tenant_has_no_ten(self, settings: Settings) -> None:
-        claims = decode_token(settings, create_refresh_token(settings, subject="u"))
+        token = create_refresh_token(settings, subject="u")
+        claims = decode_token(settings, token, token_type="refresh")
         assert claims is not None
         assert "ten" not in claims
 
@@ -187,9 +206,9 @@ class TestRejections:
         assert r.status_code == 200
         body = r.json()
         access = decode_token(settings, body["access_token"])
-        refresh = decode_token(settings, body["refresh_token"])
+        refresh = decode_token(settings, body["refresh_token"], token_type="refresh")
         assert access is not None and refresh is not None
-        assert (access["sub"], access["ten"], "type" in access) == ("user-1", "t1", False)
+        assert (access["sub"], access["ten"], access["type"]) == ("user-1", "t1", "access")
         assert (refresh["sub"], refresh["ten"], refresh["type"]) == ("user-1", "t1", "refresh")
         authed = client.get(
             "/images/99999", headers={"Authorization": f"Bearer {body['access_token']}"}
@@ -202,14 +221,13 @@ class TestAcceptedAsBefore:
 
     @pytest.mark.parametrize(
         "claims",
+        # Missing sub and missing exp were here until MM-TOKEN-HARDEN; now in REJECTED.
         [
-            _claims(sub=None),  # no sub: deps.get_auth_ctx reads it as the string "None"
-            _claims(exp=None),  # no exp: never expires (we always mint one)
-            _claims(iat=None),
-            _claims(exp=str(NOW + 600)),
-            _claims(kid="k1"),
+            _claims(iat=None, type="access"),
+            _claims(exp=str(NOW + 600), type="access"),
+            _claims(kid="k1", type="access"),
         ],
-        ids=["missing sub", "missing exp", "missing iat", "exp numeric string", "extra claim"],
+        ids=["missing iat", "exp numeric string", "extra claim"],
     )
     def test_still_accepted(self, settings: Settings, claims: dict[str, object]) -> None:
         assert decode_token(settings, _signed(HS, claims)) == claims

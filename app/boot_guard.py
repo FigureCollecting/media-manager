@@ -10,7 +10,7 @@ The guard runs when app.main is imported, before uvicorn binds the port, so
 the secret.
 
 "Non-dev" is every environment except development and test, so a new value
-fails closed. MM-TENANCY-1 (asymmetric, tenant-pinned tokens) replaces the
+fails closed. One check runs in every environment: JWT_ALGORITHM must be HS256. MM-TENANCY-1 (asymmetric, tenant-pinned tokens) replaces the
 HS256 scheme itself; this only stops the API booting in a state that is unsafe
 under it.
 """
@@ -61,11 +61,15 @@ def mount_auth_routers(app: FastAPI, settings: Settings) -> None:
 
 
 def boot_violations(settings: Settings, app: FastAPI) -> list[str]:
-    """Every reason this configuration must not start, in a fixed order; empty in a
-    dev environment."""
-    if is_dev_environment(settings):
-        return []
+    """Every reason this configuration must not start, in a fixed order. In a dev
+    environment only the algorithm is checked."""
     found: list[str] = []
+    # Every environment: the token code is written for HS256 only. The value is not
+    # echoed, in case a misplaced secret landed in this setting.
+    if settings.jwt_algorithm != "HS256":
+        found.append("JWT_ALGORITHM must be HS256")
+    if is_dev_environment(settings):
+        return found
     if settings.allow_dev_tokens:
         found.append("ALLOW_DEV_TOKENS is true")
     if settings.jwt_secret in KNOWN_DEFAULT_SECRETS:

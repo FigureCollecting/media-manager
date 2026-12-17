@@ -223,11 +223,11 @@ class TestSizeCap:
         with patch.object(auth.jwt, "decode", wraps=auth.jwt.decode) as spy:
             with caplog.at_level(logging.WARNING, logger="app.auth"):
                 assert decode_token(settings, token) is None
+            [record] = [r for r in caplog.records if r.getMessage() == "jwt_decode_failed"]
+            assert record.error == "TokenTooLarge"  # type: ignore[attr-defined]
             assert _get(client, token) == ACCESS_401
             assert _refresh(client, _token_of_length(MAX_TOKEN_BYTES + 1)) == REFRESH_401
             spy.assert_not_called()
-        [record] = [r for r in caplog.records if r.getMessage() == "jwt_decode_failed"]
-        assert record.error == "TokenTooLarge"  # type: ignore[attr-defined]
 
     def test_tokens_we_mint_are_far_below_the_cap(self, db_session, settings) -> None:
         db_session.add(
