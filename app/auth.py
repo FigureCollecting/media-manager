@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Any, cast
+from typing import Any
 
-from jose import JWTError, jwt
+import jwt
 from sqlalchemy.orm import Session
 
 from .config import Settings
@@ -35,8 +35,7 @@ def create_token(
         payload["scopes"] = scopes
     if audience:
         payload["aud"] = audience
-    token = jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
-    return cast(str, token)
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
 def create_refresh_token(
@@ -55,18 +54,15 @@ def create_refresh_token(
     }
     if tenant_id:
         payload["ten"] = tenant_id
-    token = jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
-    return cast(str, token)
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
 def decode_token(settings: Settings, token: str) -> dict[str, Any] | None:
     try:
-        return cast(
-            dict[str, Any],
-            jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm]),
-        )
-    except JWTError as e:
-        logger.warning("jwt_decode_failed", extra={"error": str(e)})
+        return jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+    except jwt.PyJWTError as e:
+        # The class names the reason; the message can echo token content (a header value).
+        logger.warning("jwt_decode_failed", extra={"error": type(e).__name__})
         return None
 
 

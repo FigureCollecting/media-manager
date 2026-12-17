@@ -6,11 +6,11 @@ issue_dev_token service path with DB lookup, missing user_id error.
 
 from __future__ import annotations
 
+import jwt
 import pytest
 from app.auth import create_token, decode_token, issue_dev_token
 from app.config import Settings
 from app.models import ServiceClient
-from jose import jwt
 
 
 @pytest.fixture()
