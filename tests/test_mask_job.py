@@ -2306,6 +2306,7 @@ class TestReevaluate:
             "unchanged": 1,
             "errors": [],
             "stopped": None,
+            "withdrawal_reasons": {"user_photo": 1},
         }
         db_session.commit()  # a dry run left nothing behind to commit
         db_session.refresh(first)
@@ -2367,16 +2368,16 @@ class TestReevaluate:
         from app.workers.mask_job import reevaluate_masks
 
         first, second = self._settle_two(db_session, store)
-        real = mask_job.mask_refusal
+        real = mask_job.mask_row_refusal
 
-        def refusal(db: Session, sha256: str, *args: object, **kwargs: object) -> object:
+        def refusal(db: Session, mask: Any, sha256: str, *args: object, **kwargs: object) -> object:
             if sha256 == first.source_sha256:
                 if error == "RuntimeError":
                     raise RuntimeError("boom")
                 _break_the_session(db)
-            return real(db, sha256, *args, **kwargs)  # type: ignore[arg-type]
+            return real(db, mask, sha256, *args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(mask_job, "mask_refusal", refusal)
+        monkeypatch.setattr(mask_job, "mask_row_refusal", refusal)
         report = reevaluate_masks(db_session, dry_run=dry_run)
         assert (report["withdrawn"], report["unchanged"]) == ([], 1)
         assert report["errors"] == [first.source_sha256]
@@ -2428,11 +2429,15 @@ class TestReevaluate:
             "unchanged": 0,
             "errors": [],
             "stopped": None,
+            "withdrawal_reasons": {},
         }
         assert [(r.status, r.reason) for r in _masks(db_session)] == before
 
-    def test_the_task_defaults_to_a_dry_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_the_task_defaults_to_a_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, stores_registered: None
+    ) -> None:
         from app.workers import tasks
+        from app.workers.withdrawal_limit import WithdrawalLimit
 
         seen: dict[str, object] = {}
 
@@ -2444,6 +2449,7 @@ class TestReevaluate:
         monkeypatch.setattr(tasks, "worker_session", _NullSession)
         assert tasks.reevaluate_published_masks() == {"dry_run": True}
         assert tasks.reevaluate_published_masks(apply=True) == {"dry_run": False}
+        assert seen["limit"] == WithdrawalLimit()  # SHOW-404: the default limit, no allowance
 
 
 class TestObjectStores:

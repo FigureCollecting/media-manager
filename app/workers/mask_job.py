@@ -48,7 +48,8 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, func, select, union, update
+from sqlalchemy import CursorResult, Row, Select, func, select, union, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, aliased
 
 from ..models import (
@@ -62,7 +63,7 @@ from ..models import (
 )
 from ..models import Image as ImageModel
 from ..object_store import ObjectStore, derived_key
-from ..publication import judged_origins, mask_refusal, store_revocations
+from ..publication import judged_origins, mask_row_refusal, store_revocations
 from .grounding import AlphaGrounding
 from .mask import MASK_MIME, MASK_PIPELINE_VERSION, MaskOutcome, build_mask_artifact
 from .mask_policy import Revoked, StoreGrants, configured_revocations, mask_eligibility, source_key
@@ -591,6 +592,15 @@ REEVALUATE_BATCH = 500
 #: log a warning for every one of a million rows.
 MAX_CONSECUTIVE_ERRORS = 5
 
+#: Rows judged in one read transaction of a reevaluation. An open transaction
+#: holds an ACCESS SHARE lock on every table it has read, which a migration's
+#: ALTER TABLE waits for (the migrate Job gives up after 5 s). 100 judgments
+#: are well under a second here and about a second at 1 ms a query.
+JUDGED_PER_TRANSACTION = 100
+
+#: A page of a reevaluation: id, status, clean sha and mask sha of each row.
+_MaskRows = Sequence[Row[int, str, str, str | None]]
+
 
 @dataclass
 class _InARow:
@@ -649,19 +659,46 @@ def reevaluate_masks(
     them in a row stop the run (a lasting fault: a server gone, a column
     renamed); stopped while judging, nothing is written. ``withdrawn`` and
     ``restored`` list what was written (a dry run: what would be), so a
-    stopped run lists none."""
-    query = select(ImageMask).where(ImageMask.status.in_(("ok", "withdrawn")))
+    stopped run lists none. ``withdrawal_reasons`` counts, by refusal, the
+    withdrawals JUDGED, and is kept when the run stops: it is what an
+    operator reads before allowing them (a ``not_granted`` count far above
+    the known drift is a store missing from the grants).
+
+    ONE ROW RULE: each row is judged as the origin serves it
+    (``app.publication.mask_row_refusal``: the clean copy's refusal, or
+    ``deleted`` while a capture of the mask's own bytes is soft-deleted).
+
+    SHORT TRANSACTIONS: the run reads for an hour or more, and an open
+    transaction holds the locks a migration's ALTER waits for, so it ends
+    its read transaction before the first judgment and then before every
+    JUDGED_PER_TRANSACTION-th. THE CALLER COMMITS FIRST: that rollback ends
+    whatever transaction the session has open, and uncommitted work in it
+    is lost."""
+    query = select(
+        ImageMask.id, ImageMask.status, ImageMask.source_sha256, ImageMask.mask_sha256
+    ).where(ImageMask.status.in_(("ok", "withdrawn")))
     if source is not None:
         query = query.where(ImageMask.source_sha256.in_(_of_source(source_key(source))))
     size = batch_size or REEVALUATE_BATCH
 
-    def batches() -> Iterator[list[ImageMask]]:
+    def read(after: int) -> _MaskRows:
+        """The page after row ``after``; read once more when the connection
+        was lost (a page costs no judgment). Any other fault ends the run."""
+        page = query.where(ImageMask.id > after).order_by(ImageMask.id).limit(size)
+        try:
+            return db.execute(page).all()
+        except DBAPIError as exc:
+            if not exc.connection_invalidated:
+                raise
+            db.rollback()
+            return db.execute(page).all()
+
+    def batches() -> Iterator[_MaskRows]:
         """The rows in id order, ``size`` at a time (keyset): never all of
-        them at once (~3.5 KB a row measured; over a million rows today)."""
+        them at once (over a million rows today), and columns only."""
         after = 0
         while True:
-            page = query.where(ImageMask.id > after).order_by(ImageMask.id).limit(size)
-            batch = list(db.execute(page).scalars())
+            batch = read(after)
             if not batch:
                 return
             after = batch[-1].id
@@ -669,11 +706,19 @@ def reevaluate_masks(
 
     errors: list[str] = []
     in_a_row = _InARow()
+    judgments = 0
 
-    def refusal_of(sha: str) -> tuple[bool, str | None]:
-        """(judged, refusal): judged False when the judgment raised."""
+    def refusal_of(sha: str, mask_sha: str | None) -> tuple[bool, str | None]:
+        """(judged, refusal): judged False when the judgment raised. The
+        rollback that ends the read transaction is inside the try: on a
+        connection lost since the last judgment it is what raises, and that
+        costs this row, not the run."""
+        nonlocal judgments
+        judgments += 1
         try:
-            refusal = mask_refusal(db, sha, store_grants, revoked)
+            if (judgments - 1) % JUDGED_PER_TRANSACTION == 0:
+                db.rollback()
+            refusal = mask_row_refusal(db, mask_sha, sha, store_grants, revoked)
         except Exception as exc:  # noqa: BLE001 -- no judgment: the row stays, the run counts it
             db.rollback()
             errors.append(sha)
@@ -686,24 +731,26 @@ def reevaluate_masks(
         in_a_row.count = 0
         return True, refusal
 
-    #: (row id, clean sha, the status judged, the status to write)
-    changes: list[tuple[int, str, str, str]] = []
+    #: (row id, clean sha, mask sha, the status judged, the status to write)
+    changes: list[tuple[int, str, str | None, str, str]] = []
+    reasons: dict[str, int] = {}
 
-    def judge(batch: list[ImageMask]) -> dict[str, Any]:
+    def judge(batch: _MaskRows) -> dict[str, Any]:
         part: dict[str, Any] = {"withdrawn": [], "restored": [], "unchanged": 0, "errors": []}
         for row in batch:
             if in_a_row.stopped:
                 break
             sha = row.source_sha256
-            judged, refusal = refusal_of(sha)
+            judged, refusal = refusal_of(sha, row.mask_sha256)
             if not judged:
                 part["errors"].append(sha)
             elif row.status == "ok" and refusal is not None:
                 part["withdrawn"].append(sha)
-                changes.append((row.id, sha, "ok", "withdrawn"))
+                reasons[refusal] = reasons.get(refusal, 0) + 1
+                changes.append((row.id, sha, row.mask_sha256, "ok", "withdrawn"))
             elif row.status == "withdrawn" and refusal is None:
                 part["restored"].append(sha)
-                changes.append((row.id, sha, "withdrawn", "ok"))
+                changes.append((row.id, sha, row.mask_sha256, "withdrawn", "ok"))
             else:
                 part["unchanged"] += 1
         return part
@@ -731,8 +778,8 @@ def reevaluate_masks(
         withdrawn, restored = [], []
         in_a_row.count = 0
         now = dt.datetime.now(dt.UTC)
-        for row_id, sha, judged_status, status in changes:
-            judged, refusal = refusal_of(sha)
+        for row_id, sha, mask_sha, judged_status, status in changes:
+            judged, refusal = refusal_of(sha, mask_sha)
             if in_a_row.stopped:
                 stopped = in_a_row.why()
                 break
@@ -762,6 +809,7 @@ def reevaluate_masks(
         "unchanged": unchanged,
         "errors": errors,
         "stopped": stopped,
+        "withdrawal_reasons": reasons,
     }
 
 

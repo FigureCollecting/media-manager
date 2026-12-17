@@ -160,6 +160,7 @@ def test_zero_rows_pass_the_limit(db_session: Session) -> None:
         "unchanged": 0,
         "errors": [],
         "stopped": None,
+        "withdrawal_reasons": {},
     }
 
 
@@ -180,16 +181,16 @@ def test_without_a_limit_a_store_command_withdraws_as_before(
 
 
 def _raising(monkeypatch: pytest.MonkeyPatch, fails: Callable[[str], bool]) -> list[str]:
-    real = mask_job.mask_refusal
+    real = mask_job.mask_row_refusal
     calls: list[str] = []
 
-    def refusal(db: Session, sha256: str, *args: object, **kwargs: object) -> object:
+    def refusal(db: Session, mask: Any, sha256: str, *args: object, **kwargs: object) -> object:
         calls.append(sha256)
         if fails(sha256):
             raise RuntimeError("column figure_galleries.source_class does not exist")
-        return real(db, sha256, *args, **kwargs)  # type: ignore[arg-type]
+        return real(db, mask, sha256, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(mask_job, "mask_refusal", refusal)
+    monkeypatch.setattr(mask_job, "mask_row_refusal", refusal)
     return calls
 
 
@@ -314,16 +315,16 @@ def test_an_error_at_the_write_leaves_the_row_and_is_counted(
     db_session: Session, store: LocalObjectStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shas = _settle(db_session, store)
-    real = mask_job.mask_refusal
+    real = mask_job.mask_row_refusal
     seen: dict[str, int] = {}
 
-    def refusal(db: Session, sha256: str, *args: object, **kwargs: object) -> object:
+    def refusal(db: Session, mask: Any, sha256: str, *args: object, **kwargs: object) -> object:
         seen[sha256] = seen.get(sha256, 0) + 1
         if sha256 == shas["shop1"] and seen[sha256] == 2:  # its second judgment: the write's
             raise RuntimeError("server closed the connection unexpectedly")
-        return real(db, sha256, *args, **kwargs)  # type: ignore[arg-type]
+        return real(db, mask, sha256, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(mask_job, "mask_refusal", refusal)
+    monkeypatch.setattr(mask_job, "mask_row_refusal", refusal)
     report = reevaluate_masks(db_session, dry_run=False, store_grants=DROPPED)
     assert report["errors"] == [shas["shop1"]]
     assert report["withdrawn"] == [shas["shop2"]]
@@ -336,16 +337,16 @@ def test_a_lasting_error_at_the_write_stops_the_writes(
 ) -> None:
     shas = _settle(db_session, store)
     monkeypatch.setattr(mask_job, "MAX_CONSECUTIVE_ERRORS", 1)
-    real = mask_job.mask_refusal
+    real = mask_job.mask_row_refusal
     judged: set[str] = set()
 
-    def refusal(db: Session, sha256: str, *args: object, **kwargs: object) -> object:
+    def refusal(db: Session, mask: Any, sha256: str, *args: object, **kwargs: object) -> object:
         if sha256 in judged:  # every write's judgment raises
             raise RuntimeError("terminating connection due to administrator command")
         judged.add(sha256)
-        return real(db, sha256, *args, **kwargs)  # type: ignore[arg-type]
+        return real(db, mask, sha256, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(mask_job, "mask_refusal", refusal)
+    monkeypatch.setattr(mask_job, "mask_row_refusal", refusal)
     report = reevaluate_masks(db_session, dry_run=False, store_grants=DROPPED)
     first_shop = next(
         r.source_sha256

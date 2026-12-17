@@ -38,7 +38,10 @@ than 500 masks or more than 1 % of the rows it judged (a store dropped,
 emptied or misspelled in the grants); ``--allow-withdrawals N`` allows up
 to N for that one run (read N from a dry run), and is printed on stderr and
 logged (``app.withdrawal_allowance``). Five judgments in a row that raise
-stop it.
+stop it. job.end's ``withdrawal_reasons`` counts the withdrawals it judged
+by reason, also when the limit stopped it: read it before allowing them.
+It is the only run that withdraws by the grants; the spine replay sends
+what it wrote.
 Exit status: 0 done; 1 ``reevaluate`` did not do it all: rows it could not
 judge (``errors``), or it stopped (``stopped`` says why: errors in a row, or
 the withdrawal limit, which writes nothing); 2 refused (nothing was changed

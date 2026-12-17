@@ -1,12 +1,17 @@
 """SHOW-404 B1: how many masks one unattended run may withdraw.
 
-Two runs withdraw masks by the origin's judgment without anyone reading
+One run withdraws masks by the origin's judgment without anyone reading
 them first: ``masks reevaluate --apply`` (the media-masks-reevaluate
-CronJob) and the spine replay (mm-report). Both judge with the configured
-MASK_STORE_GRANTS. A store dropped from it, its list emptied or its name
-misspelled makes every mask of that store ``not_granted`` in one run, so
-both runs JUDGE FIRST, check this limit, and write only when the run is
-under it. Over it, nothing is withdrawn and the run fails, naming the count.
+CronJob; the Celery task ``reevaluate_masks`` is the same run). It judges
+with the configured MASK_STORE_GRANTS. A store dropped from it, its list
+emptied or its name misspelled makes every mask of that store
+``not_granted`` in one run, so the run JUDGES EVERY ROW FIRST, checks this
+limit once for the whole run, and writes only when it is under it. Over
+it, nothing is written and the run fails, naming the count and, by reason,
+what it judged (``withdrawal_reasons``). The spine replay (mm-report) never
+reads the grants: it sends what image_masks.status says. ``revoke-store``
+and ``restore-store`` have no limit: each is an explicit command for one
+store.
 
 THE DEFAULTS (~/tmp/show404/PLAN.md): about 1.16 M ``ok`` mask rows; two
 reevaluate runs are 12 hours apart, and what moves a mask between them is

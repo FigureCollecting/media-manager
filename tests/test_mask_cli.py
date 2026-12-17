@@ -207,7 +207,7 @@ class TestSampleRun:
         def broken(*_: object, **__: object) -> None:
             raise RuntimeError("column image_versions.kind does not exist")
 
-        monkeypatch.setattr(mask_job, "mask_refusal", broken)
+        monkeypatch.setattr(mask_job, "mask_row_refusal", broken)
         code = cli.main(["--sandbox", sandbox, "reevaluate", "--apply"])
         out = capsys.readouterr().out
         applied = _report(out)
@@ -369,6 +369,8 @@ class TestReevaluateRefusals:
         assert code == 1
         assert (end["code"], end["exit"], end["withdrawn"], end["restored"]) == ("error", 1, 0, 0)
         assert end["stopped"] == f"1 withdrawals is more than 1 % of the {judged} rows judged"
+        # what the operator reads before allowing a number: the count by reason
+        assert _decode(end["withdrawal_reasons"]) == {"not_granted": 1}
         assert [x for x in lines if x["event"] == "app.withdrawn"] == []
         assert out.err == ""
         assert _mask_rows(sandbox) == settled
@@ -394,6 +396,7 @@ class TestReevaluateRefusals:
         assert (allowance["level"], allowance["allowed"]) == ("warn", int(allowed))
         end = lines[-1]
         assert end["withdrawn"] == (1 if code == 0 else 0)
+        assert _decode(end["withdrawal_reasons"]) == {"not_granted": 1}  # judged, written or not
         assert (_mask_rows(sandbox) == settled) == (code == 1)
 
     def test_a_negative_allowance_is_refused(
