@@ -32,6 +32,8 @@ from app.config import Settings
 
 SECRET = "test-secret"  # conftest sets JWT_SECRET to this for get_auth_ctx
 NOW = int(time.time())
+# Tokens are built at import; the full suite can take over 10 minutes before it reaches them.
+DAY = 86400
 HS = {"alg": "HS256", "typ": "JWT"}
 
 # Minted by python-jose 3.5.0 (the library this replaced) with SECRET:
@@ -65,7 +67,7 @@ def _signed(header: object, payload: object | str, key: str = SECRET, alg: str =
 
 
 def _claims(**extra: object) -> dict[str, object]:
-    claims: dict[str, object] = {"sub": "user-1", "exp": NOW + 600, "iat": NOW}
+    claims: dict[str, object] = {"sub": "user-1", "exp": NOW + DAY, "iat": NOW}
     claims.update(extra)
     return {k: v for k, v in claims.items() if v is not None}
 
@@ -88,7 +90,7 @@ def _rejected(**extra: object) -> dict[str, str]:
     alg_none = f"{_b64(b'{"alg": "none"}')}.{_b64(json.dumps(claims()).encode())}."
     return {
         "expired": _signed(HS, claims(exp=NOW - 10)),
-        "not yet valid (nbf)": _signed(HS, claims(nbf=NOW + 600)),
+        "not yet valid (nbf)": _signed(HS, claims(nbf=NOW + DAY)),
         "wrong signature": _signed(HS, claims(), key="another-secret"),
         "alg none": alg_none,
         "alg HS384": _signed({"alg": "HS384"}, claims(), alg="HS384"),
@@ -103,7 +105,7 @@ def _rejected(**extra: object) -> dict[str, str]:
         ),
         "sub int": _signed(HS, claims(sub=123)),
         "sub list": _signed(HS, claims(sub=["a"])),
-        "sub null": _signed(HS, f'{{"sub": null, "exp": {NOW + 600}{tail}}}'),
+        "sub null": _signed(HS, f'{{"sub": null, "exp": {NOW + DAY}{tail}}}'),
         "iat not a number": _signed(HS, claims(iat="now")),
         "aud with none expected": _signed(HS, claims(aud="service:x")),
         "jti int": _signed(HS, claims(jti=5)),
@@ -114,7 +116,7 @@ def _rejected(**extra: object) -> dict[str, str]:
         "empty": "",
         # python-jose raised (a 500) on these; PyJWT rejects them as invalid.
         "exp Infinity": _signed(HS, f'{{"sub": "u", "exp": Infinity{tail}}}'),
-        "iat Infinity": _signed(HS, f'{{"sub": "u", "exp": {NOW + 600}, "iat": Infinity{tail}}}'),
+        "iat Infinity": _signed(HS, f'{{"sub": "u", "exp": {NOW + DAY}, "iat": Infinity{tail}}}'),
         "unsigned deeply nested header": f"{_DEEP_HEADER}.e30.x",
         # Accepted under both libraries until MM-TOKEN-HARDEN; refused since.
         "missing sub": _signed(HS, claims(sub=None)),
@@ -224,7 +226,7 @@ class TestAcceptedAsBefore:
         # Missing sub and missing exp were here until MM-TOKEN-HARDEN; now in REJECTED.
         [
             _claims(iat=None, type="access"),
-            _claims(exp=str(NOW + 600), type="access"),
+            _claims(exp=str(NOW + DAY), type="access"),
             _claims(kid="k1", type="access"),
         ],
         ids=["missing iat", "exp numeric string", "extra claim"],

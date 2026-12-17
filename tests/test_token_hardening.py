@@ -35,6 +35,8 @@ from starlette.requests import Request
 REPO = Path(__file__).resolve().parent.parent
 SECRET = "test-secret"  # conftest sets JWT_SECRET to this for get_auth_ctx
 HS = {"alg": "HS256", "typ": "JWT"}
+# Tokens are built at import; the full suite can take over 10 minutes before it reaches them.
+DAY = 86400
 ACCESS_401 = (401, {"detail": "authentication required"})
 REFRESH_401 = (401, {"detail": "invalid or expired refresh token"})
 
@@ -65,7 +67,7 @@ def _signed(payload: dict[str, object] | str, header: object = HS) -> str:
 
 def _claims(token_type: str = "access", **extra: object) -> dict[str, object]:
     now = int(time.time())
-    claims: dict[str, object] = {"sub": "user-1", "exp": now + 600, "iat": now, "type": token_type}
+    claims: dict[str, object] = {"sub": "user-1", "exp": now + DAY, "iat": now, "type": token_type}
     claims.update(extra)
     return {k: v for k, v in claims.items() if v is not None}
 
@@ -132,7 +134,7 @@ class TestRequiredClaims:
         [
             _claims(sub=None),
             _claims(exp=None),
-            f'{{"sub": null, "exp": {int(time.time()) + 600}, "type": "access"}}',
+            f'{{"sub": null, "exp": {int(time.time()) + DAY}, "type": "access"}}',
         ],
         ids=["no sub", "no exp", "sub null"],
     )
