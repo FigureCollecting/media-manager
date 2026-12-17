@@ -17,6 +17,7 @@ import logging
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,43 +65,57 @@ def _claims(**extra: object) -> dict[str, object]:
     return {k: v for k, v in claims.items() if v is not None}
 
 
-_VALID = _signed(HS, _claims())
 # Deep enough to exhaust the JSON decoder's recursion limit (100 KB, before any signature check).
 _DEEP_HEADER = _b64(b"[" * 50000 + b"]" * 50000)
-_ALG_NONE = f"{_b64(b'{"alg": "none"}')}.{_b64(json.dumps(_claims()).encode())}."
 
-# Every token class python-jose rejected, rejected the same way after the swap.
-REJECTED = {
-    "expired": _signed(HS, _claims(exp=NOW - 10)),
-    "not yet valid (nbf)": _signed(HS, _claims(nbf=NOW + 600)),
-    "wrong signature": _signed(HS, _claims(), key="another-secret"),
-    "alg none": _ALG_NONE,
-    "alg HS384": _signed({"alg": "HS384"}, _claims(), alg="HS384"),
-    "alg HS512": _signed({"alg": "HS512"}, _claims(), alg="HS512"),
-    "alg RS256 header": _signed({"alg": "RS256"}, _claims()),
-    "tampered payload": ".".join(
-        [
-            _VALID.split(".")[0],
-            _b64(json.dumps(_claims(sub="admin")).encode()),
-            _VALID.split(".")[2],
-        ]
-    ),
-    "sub int": _signed(HS, _claims(sub=123)),
-    "sub list": _signed(HS, _claims(sub=["a"])),
-    "sub null": _signed(HS, '{"sub": null, "exp": %d}' % (NOW + 600)),
-    "iat not a number": _signed(HS, _claims(iat="now")),
-    "aud with none expected": _signed(HS, _claims(aud="service:x")),
-    "jti int": _signed(HS, _claims(jti=5)),
-    "payload not an object": _signed(HS, "[1, 2]"),
-    "malformed": "not.a.valid.jwt",
-    "two segments": "abc.def",
-    "signature stripped": _VALID.rsplit(".", 1)[0] + ".",
-    "empty": "",
-    # python-jose raised (a 500) on these; PyJWT rejects them as invalid.
-    "exp Infinity": _signed(HS, '{"sub": "u", "exp": Infinity}'),
-    "iat Infinity": _signed(HS, '{"sub": "u", "exp": %d, "iat": Infinity}' % (NOW + 600)),
-    "unsigned deeply nested header": f"{_DEEP_HEADER}.e30.x",
-}
+
+def _rejected(**extra: object) -> dict[str, str]:
+    """Every token class python-jose rejected, each with `extra` added to its claims.
+
+    With type="refresh" each token is a refresh token in every respect but the one
+    defect it is named for, so POST /auth/refresh can refuse it only by rejecting it.
+    Classes without a claims object (malformed, empty, a list payload, a header that
+    never parses) have nowhere to put `extra` and are the same in both sets.
+    """
+    claims = partial(_claims, **extra)
+    tail = "".join(f", {json.dumps(k)}: {json.dumps(v)}" for k, v in extra.items())
+    valid = _signed(HS, claims())
+    alg_none = f"{_b64(b'{"alg": "none"}')}.{_b64(json.dumps(claims()).encode())}."
+    return {
+        "expired": _signed(HS, claims(exp=NOW - 10)),
+        "not yet valid (nbf)": _signed(HS, claims(nbf=NOW + 600)),
+        "wrong signature": _signed(HS, claims(), key="another-secret"),
+        "alg none": alg_none,
+        "alg HS384": _signed({"alg": "HS384"}, claims(), alg="HS384"),
+        "alg HS512": _signed({"alg": "HS512"}, claims(), alg="HS512"),
+        "alg RS256 header": _signed({"alg": "RS256"}, claims()),
+        "tampered payload": ".".join(
+            [
+                valid.split(".")[0],
+                _b64(json.dumps(claims(sub="admin")).encode()),
+                valid.split(".")[2],
+            ]
+        ),
+        "sub int": _signed(HS, claims(sub=123)),
+        "sub list": _signed(HS, claims(sub=["a"])),
+        "sub null": _signed(HS, f'{{"sub": null, "exp": {NOW + 600}{tail}}}'),
+        "iat not a number": _signed(HS, claims(iat="now")),
+        "aud with none expected": _signed(HS, claims(aud="service:x")),
+        "jti int": _signed(HS, claims(jti=5)),
+        "payload not an object": _signed(HS, "[1, 2]"),
+        "malformed": "not.a.valid.jwt",
+        "two segments": "abc.def",
+        "signature stripped": valid.rsplit(".", 1)[0] + ".",
+        "empty": "",
+        # python-jose raised (a 500) on these; PyJWT rejects them as invalid.
+        "exp Infinity": _signed(HS, f'{{"sub": "u", "exp": Infinity{tail}}}'),
+        "iat Infinity": _signed(HS, f'{{"sub": "u", "exp": {NOW + 600}, "iat": Infinity{tail}}}'),
+        "unsigned deeply nested header": f"{_DEEP_HEADER}.e30.x",
+    }
+
+
+REJECTED = _rejected()
+REJECTED_REFRESH = _rejected(type="refresh")
 
 
 @pytest.fixture()
@@ -159,10 +174,27 @@ class TestRejections:
         r = client.get("/images/1", headers={"Authorization": f"Bearer {token}"})
         assert (r.status_code, r.json()) == (401, {"detail": "authentication required"})
 
-    @pytest.mark.parametrize("token", REJECTED.values(), ids=REJECTED.keys())
+    @pytest.mark.parametrize("token", REJECTED_REFRESH.values(), ids=REJECTED_REFRESH.keys())
     def test_refresh_answers_401(self, client, token: str) -> None:
         r = client.post("/auth/refresh", json={"refresh_token": token})
         assert (r.status_code, r.json()) == (401, {"detail": "invalid or expired refresh token"})
+
+    def test_refresh_accepts_a_valid_refresh_token(self, client, settings: Settings) -> None:
+        """The control for the 401s above: the same route, given a sound refresh token,
+        answers 200 with tokens that verify and work."""
+        token = create_refresh_token(settings, subject="user-1", tenant_id="t1")
+        r = client.post("/auth/refresh", json={"refresh_token": token})
+        assert r.status_code == 200
+        body = r.json()
+        access = decode_token(settings, body["access_token"])
+        refresh = decode_token(settings, body["refresh_token"])
+        assert access is not None and refresh is not None
+        assert (access["sub"], access["ten"], "type" in access) == ("user-1", "t1", False)
+        assert (refresh["sub"], refresh["ten"], refresh["type"]) == ("user-1", "t1", "refresh")
+        authed = client.get(
+            "/images/99999", headers={"Authorization": f"Bearer {body['access_token']}"}
+        )
+        assert authed.status_code == 404  # past authentication: the image does not exist
 
 
 class TestAcceptedAsBefore:
