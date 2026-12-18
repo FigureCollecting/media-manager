@@ -9,6 +9,8 @@ stops the run after a few judgments in a row, and nothing is written."""
 
 from __future__ import annotations
 
+import datetime as dt
+import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,8 @@ from app.workers.mask_job import reevaluate_masks, run_mask_batch
 from app.workers.mask_policy import ImageOrigin
 from app.workers.mask_seed import seed_clean_image
 from app.workers.withdrawal_limit import WithdrawalLimit
-from sqlalchemy import event, update
+from sqlalchemy import Update, event, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from test_mask_job import (  # noqa: F401  (stores_registered: a fixture)
@@ -361,3 +364,156 @@ def test_a_lasting_error_at_the_write_stops_the_writes(
 def _state_rows(db: Session) -> list[ImageMask]:
     db.expire_all()
     return _masks(db)
+
+
+def _failing_updates(
+    monkeypatch: pytest.MonkeyPatch, db: Session, fails: Callable[[int], bool], log: list[str]
+) -> None:
+    """The session's UPDATEs (1-based) for which ``fails`` holds raise what a
+    lost connection raises; every UPDATE tried is noted in ``log``."""
+    real = db.execute
+
+    def execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(statement, Update):
+            tried = sum(1 for x in log if x == "update") + 1
+            log.append("update")
+            if fails(tried):
+                raise OperationalError(
+                    "UPDATE image_masks",
+                    {},
+                    Exception("server closed the connection unexpectedly"),
+                    connection_invalidated=True,
+                )
+        return real(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", execute)
+
+
+def test_a_database_error_at_the_update_leaves_the_row_and_is_counted(
+    db_session: Session, store: LocalObjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CHAL S1: a connection lost between a row's write judgment and its
+    UPDATE costs that row, as a judgment error does; the run goes on."""
+    shas = _settle(db_session, store)
+    shops = [
+        r.source_sha256
+        for r in _masks(db_session)
+        if r.source_sha256 in (shas["shop1"], shas["shop2"])
+    ]
+    log: list[str] = []
+    _failing_updates(monkeypatch, db_session, lambda n: n == 1, log)
+    report = reevaluate_masks(db_session, dry_run=False, store_grants=DROPPED)
+    assert (report["errors"], report["withdrawn"], report["stopped"]) == (
+        [shops[0]],
+        [shops[1]],
+        None,
+    )
+    status = {r.source_sha256: r.status for r in _state_rows(db_session)}
+    assert (status[shops[0]], status[shops[1]]) == ("ok", "withdrawn")
+
+
+def test_a_lasting_database_error_at_the_update_stops_the_run_with_its_counts(
+    db_session: Session, store: LocalObjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first UPDATE commits, then every one fails: the run stops after
+    MAX_CONSECUTIVE_ERRORS in a row, says so under ``stopped``, lists the row
+    it wrote and never tries the rest."""
+    _settle(db_session, store)
+    monkeypatch.setattr(mask_job, "MAX_CONSECUTIVE_ERRORS", 2)
+    rows = [r.source_sha256 for r in _masks(db_session)]
+    log: list[str] = []
+    _failing_updates(monkeypatch, db_session, lambda n: n > 1, log)
+    report = reevaluate_masks(db_session, dry_run=False, revoked=EVERY_SOURCE)
+    assert log == ["update"] * 3  # the fourth row is never tried
+    assert report["withdrawn"] == [rows[0]]
+    assert report["errors"] == [rows[1], rows[2]]
+    assert report["stopped"] == "2 judgments in a row raised OperationalError: the run stopped"
+    status = {r.source_sha256: r.status for r in _state_rows(db_session)}
+    assert [status[s] for s in rows] == ["withdrawn", "ok", "ok", "ok"]
+
+
+def test_failed_updates_that_are_not_in_a_row_do_not_stop_the_run(
+    db_session: Session, store: LocalObjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write that commits ends a run of failed writes (a good judgment
+    between them does not): the 2nd and 4th UPDATE fail, two in a row never."""
+    _settle(db_session, store)
+    monkeypatch.setattr(mask_job, "MAX_CONSECUTIVE_ERRORS", 2)
+    rows = [r.source_sha256 for r in _masks(db_session)]
+    log: list[str] = []
+    _failing_updates(monkeypatch, db_session, lambda n: n in (2, 4), log)
+    report = reevaluate_masks(db_session, dry_run=False, revoked=EVERY_SOURCE)
+    assert report["stopped"] is None
+    assert (report["withdrawn"], report["errors"]) == ([rows[0], rows[2]], [rows[1], rows[3]])
+    status = {r.source_sha256: r.status for r in _state_rows(db_session)}
+    assert [status[s] for s in rows] == ["withdrawn", "ok", "withdrawn", "ok"]
+
+
+def test_each_write_is_reported_when_its_row_commits(
+    db_session: Session, store: LocalObjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CHAL S1: ``on_write`` hears of each row once its UPDATE has committed
+    and before the next UPDATE is tried, so the audit line of a row exists
+    even when the run dies after it. A failed UPDATE is not reported."""
+    shas = _settle(db_session, store)
+    row = next(r for r in _masks(db_session) if r.source_sha256 == shas["item"])
+    row.status, row.reason = "withdrawn", "no_origin"  # a restore
+    db_session.commit()
+    log: list[str] = []
+    _failing_updates(monkeypatch, db_session, lambda n: n == 2, log)
+
+    def wrote(name: str, sha: str) -> None:
+        assert not db_session.in_transaction()  # committed
+        log.append(f"{name} {sha}")
+
+    report = reevaluate_masks(db_session, dry_run=False, store_grants=DROPPED, on_write=wrote)
+    name = {shas["shop1"]: "withdrawn", shas["shop2"]: "withdrawn", shas["item"]: "restored"}
+    order = [r.source_sha256 for r in _masks(db_session) if r.source_sha256 in name]
+    assert log == [
+        "update",
+        f"{name[order[0]]} {order[0]}",
+        "update",  # fails: not reported
+        "update",
+        f"{name[order[2]]} {order[2]}",
+    ]
+    assert report["errors"] == [order[1]]
+    assert sorted(report["withdrawn"] + report["restored"]) == sorted([order[0], order[2]])
+
+
+def test_a_dry_run_reports_no_write(db_session: Session, store: LocalObjectStore) -> None:
+    _settle(db_session, store)
+    heard: list[str] = []
+    report = reevaluate_masks(
+        db_session, store_grants=DROPPED, on_write=lambda name, sha: heard.append(sha)
+    )
+    assert (len(report["withdrawn"]), heard) == (2, [])
+
+
+def test_every_row_of_one_run_shares_one_updated_at(
+    db_session: Session, store: LocalObjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CHAL S6: APPLY's record and undo find a run's rows by the one instant
+    they share. A clock that moves on every call: withdrawals and the
+    restore still carry the same instant."""
+    shas = _settle(db_session, store)
+    row = next(r for r in _masks(db_session) if r.source_sha256 == shas["item"])
+    row.status, row.reason = "withdrawn", "no_origin"
+    db_session.commit()
+    start = dt.datetime(2026, 12, 18, 0, 7, tzinfo=dt.UTC)
+    ticks: list[dt.datetime] = []
+
+    class _Ticking(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            ticks.append(start + dt.timedelta(seconds=len(ticks)))
+            return ticks[-1]
+
+    monkeypatch.setattr(mask_job, "dt", types.SimpleNamespace(datetime=_Ticking, UTC=dt.UTC))
+    report = reevaluate_masks(db_session, dry_run=False, store_grants=DROPPED)
+    assert (len(report["withdrawn"]), len(report["restored"])) == (2, 1)
+    written = {
+        r.updated_at.replace(tzinfo=None)
+        for r in _state_rows(db_session)
+        if r.source_sha256 != shas["other"]
+    }
+    assert written == {start.replace(tzinfo=None)}

@@ -411,6 +411,200 @@ class TestReevaluateRefusals:
             cli.main(["revoke-store", "shop", "--allow-withdrawals", "1"])
 
 
+def _update_fails_at(monkeypatch: pytest.MonkeyPatch, nth: int, exc: BaseException) -> None:
+    """The CLI's session raises ``exc`` at its ``nth`` UPDATE (1-based)."""
+    from sqlalchemy import Update
+
+    real_open = cli.open_stores
+
+    def open_stores(sandbox: str | None) -> tuple[Session, object]:
+        db, store = real_open(sandbox)
+        real = db.execute
+        tried = [0]
+
+        def execute(statement: object, *args: object, **kwargs: object) -> object:
+            if isinstance(statement, Update):
+                tried[0] += 1
+                if tried[0] == nth:
+                    raise exc
+            return real(statement, *args, **kwargs)  # type: ignore[call-overload]
+
+        db.execute = execute  # type: ignore[method-assign]
+        return db, store
+
+    monkeypatch.setattr(cli, "open_stores", open_stores)
+
+
+def _lost_connection() -> BaseException:
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError(
+        "UPDATE image_masks", {}, Exception("server closed the connection"), True
+    )
+
+
+class TestReevaluateExitAndAuditTrail:
+    """CHAL S1 and S5: exit 0 done; 1 not all done and NOTHING written; 3 not
+    all done and rows WERE written (job.end ``written`` counts them). Each
+    ``app.withdrawn`` / ``app.restored`` line is written when its row
+    commits, so it is there even when the run dies after it."""
+
+    @pytest.fixture()
+    def two_changes(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        settled: list[tuple[int, str, str | None]],
+    ) -> list[tuple[int, str, str]]:
+        """Two writes, in the order the run makes them: the store's name
+        misspelled (its one mask a withdrawal), and an ``ok`` row set to
+        ``withdrawn`` that qualifies (a restore). (id, sha, event) each."""
+        from app.models import ImageMask
+        from sqlalchemy import update
+
+        monkeypatch.setenv(
+            "MASK_STORE_GRANTS", json.dumps({"example-stor": ["example-store.test"]})
+        )
+        get_settings.cache_clear()
+        argv = ["--sandbox", sandbox, "reevaluate", "--allow-withdrawals", "1"]
+        assert cli.main(argv) == 0
+        lines = self._lines(capsys)
+        assert (lines[-1]["withdrawn"], lines[-1]["written"]) == (1, 0)  # a dry run writes none
+        (store_sha,) = (x["value"] for x in lines if x["event"] == "app.withdrawn")
+        engine = create_engine(f"sqlite:///{sandbox}/masks.db")
+        with Session(engine) as db:
+            rows = [
+                (r.id, r.status, r.source_sha256) for r in db.execute(select(ImageMask)).scalars()
+            ]
+            other = next((i, sha) for i, s, sha in rows if s == "ok" and sha != store_sha)
+            db.execute(
+                update(ImageMask)
+                .where(ImageMask.id == other[0])
+                .values(status="withdrawn", reason="no_origin")
+            )
+            db.commit()
+        store = next(i for i, _, sha in rows if sha == store_sha)
+        return sorted([(store, store_sha, "app.withdrawn"), (other[0], other[1], "app.restored")])
+
+    def _lines(self, capsys: pytest.CaptureFixture[str]) -> list[dict]:  # type: ignore[type-arg]
+        return [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+
+    @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+    def test_rows_that_could_not_be_judged_exit_1_when_nothing_was_written(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        settled: list[tuple[int, str, str | None]],
+        apply: bool,
+    ) -> None:
+        """S5: ``errors`` alone (``stopped`` null) fails the run."""
+        from app.workers import mask_job
+
+        real = mask_job.mask_row_refusal
+        calls: list[int] = []
+
+        def first_raises(*args: object, **kwargs: object) -> object:
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("server closed the connection unexpectedly")
+            return real(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(mask_job, "mask_row_refusal", first_raises)
+        argv = ["--sandbox", sandbox, "reevaluate", *(["--apply"] if apply else [])]
+        assert cli.main(argv) == 1
+        end = self._lines(capsys)[-1]
+        assert (end["code"], end["exit"], end["errors"], end["stopped"], end["written"]) == (
+            "error",
+            1,
+            1,
+            None,
+            0,
+        )
+        assert _mask_rows(sandbox) == settled
+
+    @pytest.mark.parametrize("fault", ["judgment", "update"])
+    def test_a_run_that_wrote_rows_but_not_all_exits_3(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        two_changes: list[tuple[int, str, str]],
+        fault: str,
+    ) -> None:
+        """The first change written, the second not: its write judgment
+        raised, or the connection was lost at its UPDATE."""
+        from app.workers import mask_job
+
+        (_, first, event), (_, second, _) = two_changes
+        if fault == "update":
+            _update_fails_at(monkeypatch, 2, _lost_connection())
+        else:
+            real = mask_job.mask_row_refusal
+            seen: list[str] = []
+
+            def write_judgment_raises(db: Session, mask: object, sha: str, *a: object) -> object:
+                seen.append(sha)
+                if sha == second and seen.count(sha) == 2:
+                    raise RuntimeError("server closed the connection unexpectedly")
+                return real(db, mask, sha, *a)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(mask_job, "mask_row_refusal", write_judgment_raises)
+        argv = ["--sandbox", sandbox, "reevaluate", "--apply", "--allow-withdrawals", "1"]
+        assert cli.main(argv) == 3
+        lines = self._lines(capsys)
+        end = lines[-1]
+        assert (end["code"], end["exit"], end["written"], end["errors"], end["stopped"]) == (
+            "error",
+            3,
+            1,
+            1,
+            None,
+        )
+        audit = [(x["event"], x["value"]) for x in lines if x["event"] in _WRITE_EVENTS]
+        assert audit == [(event, first)]
+
+    def test_all_done_exits_0_and_counts_what_it_wrote(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        two_changes: list[tuple[int, str, str]],
+    ) -> None:
+        argv = ["--sandbox", sandbox, "reevaluate", "--apply", "--allow-withdrawals", "1"]
+        assert cli.main(argv) == 0
+        lines = self._lines(capsys)
+        assert (lines[-1]["exit"], lines[-1]["written"]) == (0, 2)
+        audit = [(x["event"], x["value"]) for x in lines if x["event"] in _WRITE_EVENTS]
+        assert audit == [(event, sha) for _, sha, event in two_changes]
+
+    def test_the_audit_line_of_a_written_row_survives_a_run_that_dies(
+        self,
+        sandbox: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        two_changes: list[tuple[int, str, str]],
+    ) -> None:
+        """S1: the run dies at its second UPDATE (not a database error, so not
+        caught). The first row was committed, and its line is already out."""
+        (first_id, first, event), (second_id, _, _) = two_changes
+        before = {i: s for i, s, _ in _mask_rows(sandbox)}
+        _update_fails_at(monkeypatch, 2, RuntimeError("the pod was evicted"))
+        argv = ["--sandbox", sandbox, "reevaluate", "--apply", "--allow-withdrawals", "1"]
+        with pytest.raises(RuntimeError):
+            cli.main(argv)
+        lines = self._lines(capsys)
+        audit = [(x["event"], x["value"]) for x in lines if x["event"] in _WRITE_EVENTS]
+        assert audit == [(event, first)]
+        assert (lines[-1]["event"], lines[-1]["code"]) == ("job.end", "error")
+        after = {i: s for i, s, _ in _mask_rows(sandbox)}
+        assert after[first_id] != before[first_id]
+        assert after[second_id] == before[second_id]
+
+
+_WRITE_EVENTS = ("app.withdrawn", "app.restored")
+
+
 class TestStoreRevocation:
     """``revoke-store`` / ``restore-store``: the single commands for a store
     that asks for its cut-outs to be removed (README runbook)."""

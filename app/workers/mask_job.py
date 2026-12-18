@@ -633,6 +633,7 @@ def reevaluate_masks(
     batch_size: int | None = None,
     batch_scope: Callable[[int, Callable[[], dict[str, Any]]], dict[str, Any]] | None = None,
     limit: WithdrawalLimit | None = None,
+    on_write: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     """Withdraw every ``ok`` row whose clean image is deleted or no longer
     mask-eligible (reason: the refusal) and restore every ``withdrawn`` row
@@ -652,12 +653,17 @@ def reevaluate_masks(
     withdraw more than it allows writes NOTHING and says why under
     ``stopped``. Otherwise each change is written on its own, judged again
     and only while the row still has the status it was judged in (a hold set
-    meanwhile stays), and committed.
+    meanwhile stays), and committed; then ``on_write("withdrawn" |
+    "restored", clean sha)`` is called, so a caller's record of each write
+    exists as soon as the row does (the CLI's audit line), even if the run
+    dies before it returns. Every row of one run carries one ``updated_at``.
 
     A judgment that raises leaves its row as it is and is listed under
-    ``errors`` (a database error is no judgment). MAX_CONSECUTIVE_ERRORS of
-    them in a row stop the run (a lasting fault: a server gone, a column
-    renamed); stopped while judging, nothing is written. ``withdrawn`` and
+    ``errors`` (a database error is no judgment); so does a database error
+    at a row's UPDATE or commit. MAX_CONSECUTIVE_ERRORS of them in a row
+    stop the run (a lasting fault: a server gone, a column renamed);
+    stopped while judging, nothing is written; stopped while writing, the
+    rows already written stay, listed. ``withdrawn`` and
     ``restored`` list what was written (a dry run: what would be), so a
     stopped run lists none. ``withdrawal_reasons`` counts, by refusal, the
     withdrawals JUDGED, and is kept when the run stops: it is what an
@@ -720,16 +726,22 @@ def reevaluate_masks(
                 db.rollback()
             refusal = mask_row_refusal(db, mask_sha, sha, store_grants, revoked)
         except Exception as exc:  # noqa: BLE001 -- no judgment: the row stays, the run counts it
-            db.rollback()
-            errors.append(sha)
-            in_a_row.failed(exc)
-            logger.warning(
-                "mask_reevaluate_failed",
-                extra={"source_sha256": sha, "reason": type(exc).__name__},
-            )
+            count_error(sha, exc)
             return False, None
         in_a_row.count = 0
         return True, refusal
+
+    def count_error(sha: str, exc: Exception) -> bool:
+        """A row neither judged nor written: it stays as it is, counted.
+        True when that makes MAX_CONSECUTIVE_ERRORS in a row."""
+        db.rollback()
+        errors.append(sha)
+        in_a_row.failed(exc)
+        logger.warning(
+            "mask_reevaluate_failed",
+            extra={"source_sha256": sha, "reason": type(exc).__name__},
+        )
+        return in_a_row.stopped
 
     #: (row id, clean sha, mask sha, the status judged, the status to write)
     changes: list[tuple[int, str, str | None, str, str]] = []
@@ -779,29 +791,40 @@ def reevaluate_masks(
         in_a_row.count = 0
         now = dt.datetime.now(dt.UTC)
         for row_id, sha, mask_sha, judged_status, status in changes:
+            failed_before = in_a_row.count
             judged, refusal = refusal_of(sha, mask_sha)
             if in_a_row.stopped:
                 stopped = in_a_row.why()
                 break
             if not judged:
                 continue
+            # a good judgment does not end a run of failed writes; a write does
+            in_a_row.count = failed_before
             if (status == "withdrawn") != (refusal is not None):
                 unchanged += 1  # it changed since its judgment: the next run judges it
                 continue
-            result = db.execute(
-                update(ImageMask)
-                .where(ImageMask.id == row_id, ImageMask.status == judged_status)
-                .values(status=status, reason=refusal, updated_at=now)
-                .execution_options(synchronize_session=False)
-            )
-            written = cast("CursorResult[Any]", result).rowcount
-            db.commit()
+            try:
+                result = db.execute(
+                    update(ImageMask)
+                    .where(ImageMask.id == row_id, ImageMask.status == judged_status)
+                    .values(status=status, reason=refusal, updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                written = cast("CursorResult[Any]", result).rowcount
+                db.commit()
+            except DBAPIError as exc:  # no write: the row stays, the run counts it
+                if count_error(sha, exc):
+                    stopped = in_a_row.why()
+                    break
+                continue
+            in_a_row.count = 0
             if not written:
                 unchanged += 1  # held or rewritten meanwhile: left as it is
-            elif status == "withdrawn":
-                withdrawn.append(sha)
-            else:
-                restored.append(sha)
+                continue
+            name = "withdrawn" if status == "withdrawn" else "restored"
+            (withdrawn if status == "withdrawn" else restored).append(sha)
+            if on_write is not None:
+                on_write(name, sha)
     return {
         "dry_run": dry_run,
         "withdrawn": withdrawn,

@@ -42,10 +42,12 @@ stop it. job.end's ``withdrawal_reasons`` counts the withdrawals it judged
 by reason, also when the limit stopped it: read it before allowing them.
 It is the only run that withdraws by the grants; the spine replay sends
 what it wrote.
-Exit status: 0 done; 1 ``reevaluate`` did not do it all: rows it could not
-judge (``errors``), or it stopped (``stopped`` says why: errors in a row, or
-the withdrawal limit, which writes nothing); 2 refused (nothing was changed
-by the refused step).
+Exit status: 0 done; 1 ``reevaluate`` did not do it all and wrote NOTHING:
+rows it could not judge or write (``errors``), or it stopped (``stopped``
+says why: errors in a row, or the withdrawal limit, which writes nothing);
+3 ``reevaluate --apply`` did not do it all but WROTE rows (job.end
+``written`` counts them; each has its ``app.withdrawn`` / ``app.restored``
+line); 2 refused (nothing was changed by the refused step).
 
 Output (LG-U11): the estate's log lines on stdout, one run = one root span
 (app.telemetry): job.start; one line per record of the report (``app.items``
@@ -54,8 +56,9 @@ job.end carrying the rest of the report (counts, grounding ranges as one-line
 JSON) and ``exit``. ``reevaluate`` judges its rows in batches, each an ITEM
 (fc-shared's job model: a new root trace linked to the run) holding that
 batch's ``app.reevaluate_batch`` line (what it judged: to_withdraw,
-to_restore, unchanged, errors); the withdrawn/restored lines are written by
-the run once the rows are; its job.end carries the counts, and code error
+to_restore, unchanged, errors); each withdrawn/restored line is written by
+the run when its row commits (a dry run's, at its end); its job.end
+carries the counts (``written``: the rows it changed), and code error
 when the exit status is not 0. Every line carries run_id. A refusal is job.end's
 err. ``run --report FILE`` still writes the whole report as one JSON document.
 """
@@ -369,7 +372,12 @@ def _reevaluate(
 ) -> dict[str, Any]:
     """Each batch of rows is an item of the run: its line in its own trace,
     with what it judged. The writes come after every row is judged (SHOW-404
-    B1): the masks withdrawn and restored are lines of the run."""
+    B1): the masks withdrawn and restored are lines of the run, each written
+    when its row commits (a dry run's, after the run). ``written`` counts the
+    rows this run changed."""
+
+    def wrote(name: str, sha: str) -> None:
+        log.info("", event=f"app.{name}", value=sha)
 
     def scope(index: int, judge: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         def batch() -> dict[str, Any]:
@@ -381,13 +389,21 @@ def _reevaluate(
 
         return run.item(batch, name="item.batch", attributes={"fc.batch": index})
 
-    report = reevaluate_masks(db, dry_run=not args.apply, batch_scope=scope, limit=limit)
+    report = reevaluate_masks(
+        db,
+        dry_run=not args.apply,
+        batch_scope=scope,
+        limit=limit,
+        on_write=wrote if args.apply else None,
+    )
     counts = {}
     for name in ("withdrawn", "restored"):
-        for sha in report[name]:
-            log.info("", event=f"app.{name}", value=sha)
+        if not args.apply:
+            for sha in report[name]:
+                wrote(name, sha)
         counts[name] = len(report[name])
-    return {**report, **counts, "errors": len(report["errors"])}
+    written = counts["withdrawn"] + counts["restored"] if args.apply else 0
+    return {**report, **counts, "errors": len(report["errors"]), "written": written}
 
 
 def _command(
@@ -446,8 +462,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         name_connections(SERVICE, args.command, run.run_id)  # MEDIADB (U8)
         result = _command(args, run, log)
         summary.update(report_lines(log, result))
-        # SHOW-404: an unjudged row, a stopped run or the withdrawal limit fails the run
-        return 1 if result.get("errors") or result.get("stopped") else 0
+        # SHOW-404: an unjudged or unwritten row, a stopped run or the withdrawal
+        # limit fails the run; 3 when it wrote rows all the same, 1 when none
+        if not (result.get("errors") or result.get("stopped")):
+            return 0
+        return 3 if result.get("written") else 1
 
     try:
         return telemetry.run_job(
