@@ -22,8 +22,10 @@ from . import celery_app
 from .derivatives import compute_dominant_color, compute_thumbhash
 from .grounding import compute_bottom_margin_frac, compute_contact_band
 from .mask_job import reevaluate_masks, restore_store, revoke_store, run_mask_batch
+from .mask_policy import require_store_grants
 from .mask_seed import link_capture, pixel_digest
 from .watermark import apply_watermark, strip_exif
+from .withdrawal_limit import WithdrawalLimit
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -552,9 +554,13 @@ def generate_masks(limit: int | None = None, apply: bool = False) -> dict[str, A
 def reevaluate_published_masks(apply: bool = False) -> dict[str, Any]:
     """MASK-1: withdraw published masks whose image was deleted or is no
     longer eligible, restore withdrawn ones that qualify again. DRY RUN
-    unless ``apply=True``."""
+    unless ``apply=True``. As ``masks reevaluate`` (SHOW-404): refused
+    (GrantsMissing) when MASK_STORE_GRANTS names no store domain, and under
+    the withdrawal limit, with no allowance: a run over it writes nothing
+    and says why under ``stopped``."""
+    require_store_grants()
     with worker_session() as db:
-        return reevaluate_masks(db, dry_run=not apply)
+        return reevaluate_masks(db, dry_run=not apply, limit=WithdrawalLimit())
 
 
 @celery_app.task(name="revoke_mask_store")

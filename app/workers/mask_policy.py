@@ -149,6 +149,27 @@ def configured_store_grants() -> StoreGrants:
     return get_settings().mask_store_grants
 
 
+class GrantsMissing(ValueError):
+    """MASK_STORE_GRANTS names no store domain: a run judging by it would
+    refuse every store mask (SHOW-404 B1)."""
+
+
+def require_store_grants(store_grants: StoreGrants | None = None) -> StoreGrants:
+    """The grants (default: the configured ones), refused when no store has a
+    domain: MASK_STORE_GRANTS missing, ``{}``, ``null`` or every list empty
+    (pydantic reads the first three as ``{}``). A run that withdraws by the
+    origin's judgment calls this before it reads anything: the origin pods
+    may still hold the grants they started with, so judging by none would
+    withdraw masks the origin serves."""
+    grants = configured_store_grants() if store_grants is None else store_grants
+    if not any(domains for domains in grants.values()):
+        raise GrantsMissing(
+            "MASK_STORE_GRANTS names no store domain (missing, empty, {} or null): "
+            "every store mask would be judged not granted, so nothing was judged or withdrawn"
+        )
+    return grants
+
+
 def configured_revocations() -> Revoked:
     """MASK_STORE_REVOKED alone; app.publication.store_revocations adds the
     persisted revocations."""

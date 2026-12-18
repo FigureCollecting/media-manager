@@ -1855,6 +1855,44 @@ class TestStoreRevocation:
         assert [s for _, part in scoped for s in part["withdrawn"]] == expected["withdrawn"]
         assert sorted(expected["withdrawn"]) == sorted([shas["shop1"], shas["shop2"]])
 
+    def test_a_reevaluation_reads_its_rows_a_batch_at_a_time(
+        self, db_session: Session, store: LocalObjectStore
+    ) -> None:
+        """SHOW-404: reading every ok and withdrawn row at once measured ~3.5 KB
+        a row on postgres:17 (1.07 GB at 280k rows), so at ~1.16M rows the masks
+        Job (1Gi) could never start judging. Each read of image_masks is one
+        batch (keyset by id); the report is the same, withdrawals included."""
+        from app.models import MaskStoreRevocation
+        from app.workers.mask_job import reevaluate_masks
+        from sqlalchemy import event
+
+        shas = self._settle_all(db_session, store)
+        db_session.add(MaskStoreRevocation(source="shop"))
+        db_session.commit()
+        expected = reevaluate_masks(db_session, dry_run=True, batch_size=100)
+        fetched: list[int] = []
+        engine = db_session.get_bind()
+
+        def count(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+            if "FROM image_masks" in statement:
+                assert "LIMIT" in statement, statement
+                fetched.append(1)
+
+        event.listen(engine, "after_cursor_execute", count)
+        try:
+            report = reevaluate_masks(db_session, dry_run=False, batch_size=2)
+        finally:
+            event.remove(engine, "after_cursor_execute", count)
+        assert fetched, "the rows were read"
+        assert expected == {**report, "dry_run": True}
+        assert sorted(report["withdrawn"]) == sorted([shas["shop1"], shas["shop2"]])
+        rows = len(expected["withdrawn"]) + len(expected["restored"]) + expected["unchanged"]
+        # several batches, so the keyset has to move: one read per batch and the empty last one
+        assert rows > 2 and len(fetched) == (rows + 1) // 2 + 1
+        # and a second pass finds what the first wrote: every row seen once
+        again = reevaluate_masks(db_session, dry_run=False, batch_size=2)
+        assert (again["withdrawn"], again["restored"], again["unchanged"]) == ([], [], rows)
+
     def test_a_reevaluation_limited_to_a_source_names_it_as_the_policy_does(
         self, db_session: Session, store: LocalObjectStore
     ) -> None:
@@ -2266,6 +2304,9 @@ class TestReevaluate:
             "withdrawn": [first.source_sha256],
             "restored": [],
             "unchanged": 1,
+            "errors": [],
+            "stopped": None,
+            "withdrawal_reasons": {"user_photo": 1},
         }
         db_session.commit()  # a dry run left nothing behind to commit
         db_session.refresh(first)
@@ -2313,7 +2354,7 @@ class TestReevaluate:
 
     @pytest.mark.parametrize("error", ["RuntimeError", "IntegrityError"])
     @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
-    def test_a_judgment_that_raises_withdraws_that_row_and_the_rest_are_judged(
+    def test_a_judgment_that_raises_leaves_that_row_and_is_counted(
         self,
         db_session: Session,
         store: LocalObjectStore,
@@ -2321,27 +2362,28 @@ class TestReevaluate:
         dry_run: bool,
         error: str,
     ) -> None:
-        """Fail closed, one row at a time: a row whose judgment raises is
-        withdrawn (reason: the exception's class), and the batch goes on."""
+        """SHOW-404 B2: a database error is no judgment. The row whose
+        judgment raises stays as it is, is counted under ``errors``, and the
+        rest of the batch is judged."""
         from app.workers.mask_job import reevaluate_masks
 
         first, second = self._settle_two(db_session, store)
-        real = mask_job.mask_refusal
+        real = mask_job.mask_row_refusal
 
-        def refusal(db: Session, sha256: str, *args: object, **kwargs: object) -> object:
+        def refusal(db: Session, mask: Any, sha256: str, *args: object, **kwargs: object) -> object:
             if sha256 == first.source_sha256:
                 if error == "RuntimeError":
                     raise RuntimeError("boom")
                 _break_the_session(db)
-            return real(db, sha256, *args, **kwargs)  # type: ignore[arg-type]
+            return real(db, mask, sha256, *args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(mask_job, "mask_refusal", refusal)
+        monkeypatch.setattr(mask_job, "mask_row_refusal", refusal)
         report = reevaluate_masks(db_session, dry_run=dry_run)
-        assert (report["withdrawn"], report["unchanged"]) == ([first.source_sha256], 1)
+        assert (report["withdrawn"], report["unchanged"]) == ([], 1)
+        assert report["errors"] == [first.source_sha256]
         db_session.refresh(first)
         db_session.refresh(second)
-        expected = ("ok", None) if dry_run else ("withdrawn", error)
-        assert (first.status, first.reason) == expected
+        assert (first.status, first.reason) == ("ok", None)
         assert (second.status, second.reason) == ("ok", None)
 
     def test_a_malformed_origin_withdraws_only_its_mask(
@@ -2380,11 +2422,22 @@ class TestReevaluate:
         before = [(r.status, r.reason) for r in _masks(db_session)]
         assert sorted(before) == [("held", "full_frame"), ("ineligible", "user_photo")]
         report = reevaluate_masks(db_session, dry_run=False)
-        assert report == {"dry_run": False, "withdrawn": [], "restored": [], "unchanged": 0}
+        assert report == {
+            "dry_run": False,
+            "withdrawn": [],
+            "restored": [],
+            "unchanged": 0,
+            "errors": [],
+            "stopped": None,
+            "withdrawal_reasons": {},
+        }
         assert [(r.status, r.reason) for r in _masks(db_session)] == before
 
-    def test_the_task_defaults_to_a_dry_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_the_task_defaults_to_a_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, stores_registered: None
+    ) -> None:
         from app.workers import tasks
+        from app.workers.withdrawal_limit import WithdrawalLimit
 
         seen: dict[str, object] = {}
 
@@ -2396,6 +2449,7 @@ class TestReevaluate:
         monkeypatch.setattr(tasks, "worker_session", _NullSession)
         assert tasks.reevaluate_published_masks() == {"dry_run": True}
         assert tasks.reevaluate_published_masks(apply=True) == {"dry_run": False}
+        assert seen["limit"] == WithdrawalLimit()  # SHOW-404: the default limit, no allowance
 
 
 class TestObjectStores:

@@ -203,6 +203,23 @@ def _captures_live(db: Session, sha256: str) -> bool:
     return dead is None
 
 
+def mask_row_refusal(
+    db: Session,
+    mask_sha256: str | None,
+    source_sha256: str,
+    store_grants: StoreGrants | None = None,
+    revoked: Revoked | None = None,
+) -> str | None:
+    """None while the image_masks row (these mask bytes, cut from this clean
+    copy) may be published; otherwise why not: ``deleted`` while a capture of
+    the mask's own bytes is soft-deleted, else ``mask_refusal``'s answer for
+    the copy. The one row rule, read by the origin (``servable``) and by
+    ``masks reevaluate``."""
+    if mask_sha256 is not None and not _captures_live(db, mask_sha256):
+        return "deleted"
+    return mask_refusal(db, source_sha256, store_grants, revoked)
+
+
 def servable(
     db: Session,
     obj: PublicObject,
@@ -213,15 +230,17 @@ def servable(
     ``store_revocations(db)``, read per judgment."""
     if obj.kind == "sanitized":
         return images_behind(db, obj.sha256) is not None
-    if not _captures_live(db, obj.sha256):
-        return False
     if obj.kind == "mask":
         sources = db.execute(
             select(ImageMask.source_sha256).where(
                 ImageMask.mask_sha256 == obj.sha256, ImageMask.status == "ok"
             )
         ).scalars()
-        return any(mask_refusal(db, s, store_grants, revoked) is None for s in sources)
+        return any(
+            mask_row_refusal(db, obj.sha256, s, store_grants, revoked) is None for s in sources
+        )
+    if not _captures_live(db, obj.sha256):
+        return False
     # 'matted' -- and any kind not named above -- is derivative work cut from
     # a clean copy: served while its own version is live and that copy may
     # carry a mask, judged over every image behind it.
