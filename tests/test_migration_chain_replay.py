@@ -999,6 +999,52 @@ def test_downgrading_the_prefix_index_drops_restores_the_gallery_image_indexs_sc
         admin_engine.dispose()
 
 
+def test_downgrading_the_mask_acks_restores_the_public_tiers_schema(
+    empty_database_url: str, pg_admin_url: str
+) -> None:
+    """0012's downgrade (MMREPORT-DELTA) drops exactly spine_mask_acks and
+    spine_report_runs.full_shard."""
+    up = _run_alembic("upgrade", "head", database_url=empty_database_url)
+    assert up.returncode == 0, up.stdout + up.stderr
+    engine = create_engine(empty_database_url)
+    try:
+        insp = inspect(engine)
+        assert "spine_mask_acks" in insp.get_table_names()
+        assert sorted(insp.get_pk_constraint("spine_mask_acks")["constrained_columns"]) == [
+            "pipeline_version",
+            "source_sha256",
+        ]
+        full_shard = {c["name"]: c for c in insp.get_columns("spine_report_runs")}["full_shard"]
+        assert full_shard["nullable"] is True and str(full_shard["type"]) == "SMALLINT"
+    finally:
+        engine.dispose()
+    down = _run_alembic("downgrade", "0011_add_public_tiers", database_url=empty_database_url)
+    assert down.returncode == 0, down.stdout + down.stderr
+
+    before_dbname = f"migtest_0011_{uuid.uuid4().hex[:8]}"
+    admin_engine = create_engine(pg_admin_url, isolation_level="AUTOCOMMIT")
+    with admin_engine.connect() as conn:
+        conn.execute(text(f'CREATE DATABASE "{before_dbname}"'))
+    admin_engine.dispose()
+    before_url = pg_admin_url.rsplit("/", 1)[0] + f"/{before_dbname}"
+    try:
+        only = _run_alembic("upgrade", "0011_add_public_tiers", database_url=before_url)
+        assert only.returncode == 0, only.stdout + only.stderr
+        downgraded_engine = create_engine(empty_database_url)
+        before_engine = create_engine(before_url)
+        try:
+            assert "spine_mask_acks" not in inspect(downgraded_engine).get_table_names()
+            assert _schema_snapshot(downgraded_engine) == _schema_snapshot(before_engine)
+        finally:
+            downgraded_engine.dispose()
+            before_engine.dispose()
+    finally:
+        admin_engine = create_engine(pg_admin_url, isolation_level="AUTOCOMMIT")
+        with admin_engine.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{before_dbname}" WITH (FORCE)'))
+        admin_engine.dispose()
+
+
 def test_the_prefix_index_drops_wait_behind_a_reading_transaction_under_the_jobs_lock_timeout(
     empty_database_url: str,
 ) -> None:

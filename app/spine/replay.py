@@ -35,8 +35,15 @@ PER BATCH of at most 200 originals, in sha order:
   2. ReportDerivative for each depiction: the clean copy, its mime and size,
      the clean pipeline's version, its instant, and its own appearance
      (thumbhash, dominant colour; a grounding only for a transparent copy).
-  3. ReportMask for each published mask row of the copies whose LAST
+  3. ReportMask for each published mask row DUE of the copies whose LAST
      original is in this batch (so their derivatives have been reported).
+     DUE (MMREPORT-DELTA): ``spine_mask_acks`` holds no ack for (copy,
+     pipeline_version) with these bytes (R1); or this run reported the
+     copy's derivative (R2); or the copy is in the run's rolling shard,
+     ``shard_of(copy) == full_shard`` (R3); or the run is ``--full`` (R4).
+     The rest are skipped, counted. An ack row is written only AFTER an OK
+     ack and committed with the batch, so a refused, orphaned,
+     unregistered, stopped or killed send leaves none and goes again.
      FAILED_PRECONDITION (no derivative registered for the copy): when this
      run reported that derivative it is retried, and if it persists the mask
      is ``unregistered`` (exit 1); when no original of the copy had a
@@ -44,11 +51,18 @@ PER BATCH of at most 200 originals, in sha order:
      it is an ``orphan``: expected, counted, the originals named in the
      batch line, never a failure.
   4. A restore (WithdrawMask restore=true) for each published mask whose
-     withdrawal this replay once sent (``spine_mask_withdrawals``).
+     withdrawal this replay once sent (``spine_mask_withdrawals``, read
+     once per chunk of copies). Every run, whatever the acks say.
   5. WithdrawMask for each withdrawn mask, recorded in
      ``spine_mask_withdrawals`` BEFORE the call.
 A last TAIL batch carries the copies no original planned (dead copies): their
 withdrawals only.
+
+THE ROLLING SHARD. A new run takes ``full_shard`` = the newest DONE run's
+shard + 1 (mod 14), else 0; a resumed run keeps its own, and a restart
+recomputes it from the done runs, so a run that stops or dies never moves
+it: 14 done runs re-send every acked mask once. A ``--full`` run, and a row
+an image before this one left (both NULL), send every mask and move nothing.
 
 IDEMPOTENT AND RESUMABLE. Every call is retry-safe by contract, so a rerun
 stores nothing new. The run ledger is ``spine_report_runs``: the cursor is
@@ -83,7 +97,9 @@ from functools import partial
 from typing import Any
 
 import grpc
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, aliased
 
 from ..models import Image as ImageModel
@@ -92,6 +108,7 @@ from ..models import (
     ImageVersion,
     PublicObject,
     PublicObjectImage,
+    SpineMaskAck,
     SpineMaskWithdrawal,
     SpineReportRun,
 )
@@ -121,10 +138,34 @@ WARNINGS_QUOTED = 5
 #: The reason sent for a withdrawn row that records none: the spine refuses
 #: a withdrawal without one, and the withdrawal must still reach it.
 NO_REASON = "withdrawn (no reason recorded)"
+#: The rolling shards: each run re-sends the acked masks of one.
+SHARDS = 14
+#: Counts every run records, at 0 too (a missing key reads as "not recorded").
+ALWAYS_COUNTED = (
+    "ReportMask.orphan",
+    "ReportMask.unregistered",
+    "ReportMask.skipped",
+    "ReportMask.acked_now",
+)
+#: INSERT ... ON CONFLICT DO UPDATE, per dialect (Postgres in the cluster,
+#: SQLite in a sandbox and the tests); any other dialect is a KeyError.
+_ACK_INSERT: dict[str, Callable[..., Any]] = {"postgresql": pg_insert, "sqlite": sqlite_insert}
 
 GROUNDING_FIELDS = tuple(f.name for f in AlphaGrounding.__dataclass_fields__.values())
 
-__all__ = ["CLEAN_PIPELINE_VERSION", "ReplayConfig", "load_plan", "make_batches", "run_replay"]
+__all__ = [
+    "CLEAN_PIPELINE_VERSION",
+    "ReplayConfig",
+    "load_plan",
+    "make_batches",
+    "run_replay",
+    "shard_of",
+]
+
+
+def shard_of(copy: str) -> int:
+    """The rolling shard (0-13) a clean copy's masks are re-sent in."""
+    return int(copy[:2], 16) % SHARDS
 
 
 # --------------------------------------------------------------------------
@@ -161,6 +202,10 @@ class Plan:
     masked: set[str] = field(default_factory=set)
     #: copy -> published mask bytes with no ``mask`` public object (never sent)
     objectless: dict[str, list[str]] = field(default_factory=dict)
+    #: (copy, pipeline_version) -> the mask bytes the spine acked (loaded copies)
+    acks: dict[tuple[str, str], str] = field(default_factory=dict)
+    #: the loaded copies' published mask bytes whose withdrawal this replay sent
+    restoring: set[str] = field(default_factory=set)
     #: the newest mask row the index read: a row written after it (the mask
     #: batch runs alongside) waits for the next run, as it did when the whole
     #: plan was read at once, so a withdrawal is never judged against a
@@ -186,8 +231,10 @@ class Plan:
     def load(self, db: Session, copies: Iterable[str]) -> None:
         """Read the details of ``copies`` (read only), replacing the last
         ones: their records when live, their reports, withdrawals and
-        objectless masks."""
+        objectless masks, the acks of their reports and the withdrawals
+        sent for them (one query each per chunk)."""
         self.copies, self.reports, self.withdrawals, self.objectless = {}, {}, {}, {}
+        self.acks, self.restoring = {}, set()
         wanted = sorted(set(copies))
         for i in range(0, len(wanted), DETAIL_CHUNK):
             self._load_chunk(db, wanted[i : i + DETAIL_CHUNK])
@@ -256,6 +303,23 @@ class Plan:
                 else:
                     withdrawn = Withdrawal(row.mask_sha256, "deleted", None)
                 self.withdrawals.setdefault(row.source_sha256, []).append(withdrawn)
+        reported = [c for c in chunk if c in self.reports]
+        if not reported:
+            return
+        for ack in db.execute(
+            select(
+                SpineMaskAck.source_sha256, SpineMaskAck.pipeline_version, SpineMaskAck.mask_sha256
+            ).where(SpineMaskAck.source_sha256.in_(reported))
+        ):
+            self.acks[(ack.source_sha256, ack.pipeline_version)] = ack.mask_sha256
+        sent = sorted({m.mask_sha256 for c in reported for m in self.reports[c]})
+        self.restoring.update(
+            db.execute(
+                select(SpineMaskWithdrawal.mask_sha256).where(
+                    SpineMaskWithdrawal.mask_sha256.in_(sent)
+                )
+            ).scalars()
+        )
 
 
 def _dead_copies(db: Session) -> set[str]:
@@ -415,6 +479,8 @@ class ReplayConfig:
     lease_seconds: int = DEFAULT_LEASE_SECONDS
     dry_run: bool = False
     restart: bool = False
+    #: send every published mask, acked or not (recovery); moves no shard
+    full: bool = False
     pipeline_version: str = CLEAN_PIPELINE_VERSION
 
     def __post_init__(self) -> None:
@@ -459,6 +525,9 @@ class _BatchReport:
     #: a depiction to lease, and those originals
     orphan_masks: int = 0
     orphans: set[str] = field(default_factory=set)
+    #: masks not due (acked, outside the shard), and OK acks recorded
+    skipped: int = 0
+    acked_now: int = 0
     local_refused: Counter[str] = field(default_factory=Counter)
     local_warnings: int = 0
     quoted: list[str] = field(default_factory=list)
@@ -490,6 +559,8 @@ class _BatchReport:
         out["ReportDerivative"]["states"] = dict(self.states)
         out["ReportMask"]["unregistered"] = self.unregistered
         out["ReportMask"]["orphan"] = self.orphan_masks
+        out["ReportMask"]["skipped"] = self.skipped
+        out["ReportMask"]["acked_now"] = self.acked_now
         return out
 
     def flat(self) -> Counter[str]:
@@ -505,6 +576,8 @@ class _BatchReport:
             flat[f"local.refused.{name}"] += n
         flat["ReportMask.unregistered"] += self.unregistered
         flat["ReportMask.orphan"] += self.orphan_masks
+        flat["ReportMask.skipped"] += self.skipped
+        flat["ReportMask.acked_now"] += self.acked_now
         flat["orphan"] += len(self.orphans)
         flat["leased"] += self.leased
         flat["unrequested"] += self.unrequested
@@ -523,10 +596,57 @@ class _Run:
     started: dt.datetime
     ledger: SpineReportRun | None
     owner: str
+    #: send every published mask (R4): a ``--full`` run or a NULL-shard row
+    full: bool = False
+    #: the rolling shard whose acked masks this run sends again (R3)
+    full_shard: int | None = None
     #: copies this run reported a derivative for and whose masks are not yet
     #: due: dropped once they are, so the run holds no more as it passes
     landed: set[str] = field(default_factory=set)
     withdrawn_now: set[str] = field(default_factory=set)
+    #: OK acks of this batch, (copy, pipeline_version) -> mask bytes, written
+    #: by :meth:`write_acks` in the batch's own commit
+    acked: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def due(self, copy: str, mask: msg.MaskRecord) -> bool:
+        """Whether ``mask`` of ``copy`` is sent: R1-R4 (module docstring)."""
+        return (
+            self.full
+            or copy in self.landed
+            or self.plan.acks.get((copy, mask.pipeline_version)) != mask.mask_sha256
+            or shard_of(copy) == self.full_shard
+        )
+
+    def write_acks(self) -> None:
+        """Upsert this batch's OK acks (another run's row for the same key
+        is overwritten, never an error); the caller commits."""
+        assert self.ledger is not None
+        if not self.acked:
+            return
+        rows = [
+            {
+                "source_sha256": copy,
+                "pipeline_version": version,
+                "mask_sha256": mask_sha,
+                "acked_at": self.now(),
+                "run_id": self.ledger.id,
+            }
+            for (copy, version), mask_sha in sorted(self.acked.items())
+        ]
+        self.acked = {}
+        insert = _ACK_INSERT[self.db.get_bind().dialect.name]
+        for i in range(0, len(rows), DETAIL_CHUNK):
+            stmt = insert(SpineMaskAck).values(rows[i : i + DETAIL_CHUNK])
+            self.db.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[SpineMaskAck.source_sha256, SpineMaskAck.pipeline_version],
+                    set_={
+                        "mask_sha256": stmt.excluded.mask_sha256,
+                        "acked_at": stmt.excluded.acked_at,
+                        "run_id": stmt.excluded.run_id,
+                    },
+                )
+            )
 
     # ----- one call, counted -------------------------------------------------
 
@@ -669,6 +789,9 @@ class _Run:
         client = self.client
         self._objectless(report, copy)
         for mask in self.plan.reports_for(copy):
+            if not self.due(copy, mask):
+                report.skipped += 1
+                continue
             try:
                 built = msg.mask_report(mask)
             except FieldRefused as exc:
@@ -685,20 +808,25 @@ class _Run:
             if ack is not None:
                 report.rpc["ReportMask"]["stored"] += ack.stored
                 report.rpc["ReportMask"]["matched"] += ack.matched
+                # only now, after the spine's OK: never before the call
+                self.acked[(copy, mask.pipeline_version)] = mask.mask_sha256
+                report.acked_now += 1
 
     def _restores(self, report: _BatchReport, copy: str) -> None:
         assert self.client is not None
         client = self.client
         for mask in self.plan.reports_for(copy):
             sha = mask.mask_sha256
-            sent = self.db.get(SpineMaskWithdrawal, sha)
-            if sent is None:
+            if sha not in self.plan.restoring:
                 continue
             ack = self._send(report, "RestoreMask", partial(client.withdraw_mask, msg.restore(sha)))
             if ack is not None:
                 report.rpc["RestoreMask"]["stored"] += ack.stored
                 report.rpc["RestoreMask"]["matched"] += ack.matched
-                self.db.delete(sent)
+                self.plan.restoring.discard(sha)
+                self.db.execute(
+                    delete(SpineMaskWithdrawal).where(SpineMaskWithdrawal.mask_sha256 == sha)
+                )
                 self.db.commit()
 
     def _withdrawals(self, report: _BatchReport, copy: str) -> None:
@@ -779,13 +907,17 @@ class _Run:
         for copy in batch.copies_due:
             self._objectless(report, copy)
             for mask in self.plan.reports_for(copy):
-                would(
-                    "ReportMask",
-                    derivative_sha256=copy,
-                    pipeline_version=mask.pipeline_version,
-                    mask_sha256=mask.mask_sha256,
-                )
-                if self.db.get(SpineMaskWithdrawal, mask.mask_sha256) is not None:
+                # R2 cannot be judged here: a dry run leases nothing
+                if not self.due(copy, mask):
+                    report.skipped += 1
+                else:
+                    would(
+                        "ReportMask",
+                        derivative_sha256=copy,
+                        pipeline_version=mask.pipeline_version,
+                        mask_sha256=mask.mask_sha256,
+                    )
+                if mask.mask_sha256 in self.plan.restoring:
                     would("WithdrawMask", mask_sha256=mask.mask_sha256, restore=True)
             for w in self.plan.withdrawals_for(copy):
                 would("WithdrawMask", mask_sha256=w.mask_sha256, restore=False, reason=w.reason)
@@ -809,12 +941,30 @@ def _open_ledger(
         return running, True
     if running is not None:
         running.status, running.finished_at = "abandoned", now
-    run = SpineReportRun(status="running", counts={}, batch_size=config.batch_size, started_at=now)
+    run = SpineReportRun(
+        status="running",
+        counts={},
+        batch_size=config.batch_size,
+        started_at=now,
+        full_shard=None if config.full else _next_shard(db),
+    )
     if running is not None:
         run.resume_not_before = running.resume_not_before  # its holds still bind
     db.add(run)
     db.commit()
     return run, False
+
+
+def _next_shard(db: Session) -> int:
+    """The shard after the newest DONE run's (0 with none): a run that
+    stopped, died or was abandoned never moves it."""
+    last = db.execute(
+        select(SpineReportRun.full_shard)
+        .where(SpineReportRun.status == "done", SpineReportRun.full_shard.is_not(None))
+        .order_by(SpineReportRun.id.desc())
+        .limit(1)
+    ).scalar()
+    return 0 if last is None else (last + 1) % SHARDS
 
 
 def _failed(counts: dict[str, int]) -> bool:
@@ -849,6 +999,7 @@ def run_replay(
     plan = load_plan(db, details=False)
     ledger: SpineReportRun | None = None
     cursor: str | None = None
+    full_shard: int | None
     if config.dry_run:
         running = (
             db.execute(select(SpineReportRun).where(SpineReportRun.status == "running"))
@@ -856,9 +1007,16 @@ def run_replay(
             .first()
         )
         cursor = None if running is None or config.restart else running.cursor_sha256
+        if config.full:
+            full_shard = None
+        elif running is not None and not config.restart:
+            full_shard = running.full_shard
+        else:
+            full_shard = _next_shard(db)
     else:
         ledger, resumed = _open_ledger(db, config, started)
         cursor = ledger.cursor_sha256
+        full_shard = ledger.full_shard
         if resumed or ledger.resume_not_before is not None:
             wait = 0.0
             if ledger.resume_not_before is not None:
@@ -883,6 +1041,8 @@ def run_replay(
         started=started,
         ledger=ledger,
         owner=f"mm-report run {ledger.id if ledger else 'dry'} on {socket.gethostname()}",
+        full=config.full or full_shard is None,
+        full_shard=full_shard,
     )
     batches = make_batches(plan, size=config.batch_size, after=cursor)
     emit(
@@ -895,6 +1055,9 @@ def run_replay(
             "published_masks": len(plan.published),
             "batches": len(batches),
             "cursor": cursor,
+            "full_shard": full_shard,
+            "full": run.full,
+            "acks_known": db.execute(select(func.count()).select_from(SpineMaskAck)).scalar_one(),
         }
     )
 
@@ -905,7 +1068,9 @@ def run_replay(
             return None
         assert ledger is not None
         report, stop = run.batch(batch)
-        ledger.counts = dict(Counter(ledger.counts) + report.flat())
+        run.write_acks()  # committed below, with the cursor (or the stop)
+        counts = Counter(ledger.counts) + report.flat()
+        ledger.counts = {**dict.fromkeys(ALWAYS_COUNTED, 0), **counts}
         emit(report.line(ledger.id))
         if stop is not None:
             db.commit()

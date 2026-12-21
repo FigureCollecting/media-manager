@@ -2,7 +2,7 @@
 
     python -m app.cli.mask_report [--dry-run] [--spine-url URL] [--batch-size N]
         [--lease-seconds S] [--deadline-seconds S] [--max-attempts N] [--restart]
-        [--sandbox DIR]
+        [--full] [--sandbox DIR]
 
 Runs in the cluster as the ``mm-report`` Job (namespace ``media``, service
 account ``media-report``): it reads the media DB (``DATABASE_URL``) and calls
@@ -14,7 +14,10 @@ sends, in what order, and how it resumes: app.spine.replay.
 ``--dry-run`` reads the media DB and prints every call it would make; it
 opens no gRPC channel and writes nothing. ``--restart`` abandons an
 unfinished run and starts over (by default an unfinished run is resumed
-after its cursor). ``--sandbox DIR`` reads ``DIR/masks.db`` (SQLite) instead
+after its cursor). A run sends only the masks the spine has not acked
+(``spine_mask_acks``) plus its rolling 1/14 shard; ``--full`` sends every
+published mask and moves no shard (recovery, e.g. after a spine-only
+restore). ``--sandbox DIR`` reads ``DIR/masks.db`` (SQLite) instead
 of DATABASE_URL.
 
 Output (LG-U11): the estate's log line on stdout (app.telemetry), one run =
@@ -91,6 +94,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS)
     p.add_argument("--max-attempts", type=int, default=5, help="per call, retries included")
     p.add_argument("--restart", action="store_true", help="abandon an unfinished run")
+    p.add_argument(
+        "--full", action="store_true", help="send every published mask, acked or not (recovery)"
+    )
     p.add_argument("--sandbox", help="read DIR/masks.db (SQLite) instead of DATABASE_URL")
     return p
 
@@ -104,6 +110,7 @@ def _run(args: argparse.Namespace, emit: EventLines, run: telemetry.JobRun) -> i
             lease_seconds=args.lease_seconds,
             dry_run=args.dry_run,
             restart=args.restart,
+            full=args.full,
         )
         policy = RetryPolicy(max_attempts=args.max_attempts)
         if not args.deadline_seconds > 0:

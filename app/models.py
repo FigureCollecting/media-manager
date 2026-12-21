@@ -554,6 +554,9 @@ class SpineReportRun(Base):
         DateTime(timezone=True), default=lambda: dt.datetime.now(dt.UTC), nullable=False
     )
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    #: MMREPORT-DELTA: the rolling 1/14 shard whose acked masks this run sends
+    #: again (0-13); NULL = a ``--full`` run, or a row an older image wrote
+    full_shard: Mapped[int | None] = mapped_column(SmallInteger)
 
     __table_args__ = (
         CheckConstraint(
@@ -577,6 +580,22 @@ class SpineMaskWithdrawal(Base):
     sent_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: dt.datetime.now(dt.UTC), nullable=False
     )
+
+
+class SpineMaskAck(Base):
+    """MMREPORT-DELTA: a mask the spine ACKED (an OK ReportMask), keyed as the
+    spine keys its mask rows: (clean copy, pipeline_version). Written only
+    AFTER the ack, so a failed, refused, orphaned or killed send leaves no
+    row and the next run sends it again. The replay skips a mask whose row
+    holds the same bytes, outside its rolling shard."""
+
+    __tablename__ = "spine_mask_acks"
+
+    source_sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pipeline_version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    mask_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    acked_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[int | None] = mapped_column(Integer)
 
 
 class DisplayOriginal(Base):
