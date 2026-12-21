@@ -36,13 +36,20 @@ GRANT SELECT (id, image_id, deleted_at) ON image_versions TO media_report;
 GRANT SELECT ON public_objects, public_object_images, image_masks TO media_report;
 GRANT SELECT, INSERT, UPDATE ON spine_report_runs TO media_report;
 GRANT SELECT, INSERT, DELETE ON spine_mask_withdrawals TO media_report;
-GRANT SELECT, INSERT, UPDATE ON spine_mask_acks TO media_report;
+GRANT SELECT, INSERT ON spine_mask_acks TO media_report;
+GRANT UPDATE (mask_sha256, acked_at, run_id) ON spine_mask_acks TO media_report;
 GRANT USAGE ON SEQUENCE spine_report_runs_id_seq TO media_report;
 """
 
-#: MMREPORT-DELTA: the line fc-infra's grants.sql carries for the ack ledger
-#: (the ack is an INSERT ... ON CONFLICT DO UPDATE, so both are needed).
-ACK_GRANT = "GRANT SELECT, INSERT, UPDATE ON spine_mask_acks TO media_report;"
+#: MMREPORT-DELTA: the lines fc-infra's grants.sql carries for the ack ledger.
+#: The ack is INSERT ... ON CONFLICT DO UPDATE SET mask_sha256, acked_at,
+#: run_id: UPDATE on exactly those columns, so the key is never rewritten,
+#: and no DELETE.
+ACK_INSERT_GRANT = "GRANT SELECT, INSERT ON spine_mask_acks TO media_report;"
+ACK_UPDATE_GRANT = (
+    "GRANT UPDATE (mask_sha256, acked_at, run_id) ON spine_mask_acks TO media_report;"
+)
+ACK_GRANTS = (ACK_INSERT_GRANT, ACK_UPDATE_GRANT)
 
 
 def _no_channel() -> SpineMediaClient:
@@ -72,8 +79,9 @@ def as_media_report(empty_database_url: str) -> Iterator[tuple[str, str]]:  # no
     yield empty_database_url, _grant(empty_database_url, GRANTS)
 
 
-def test_the_ack_grant_is_the_one_line_grants_sql_carries() -> None:
-    assert ACK_GRANT in GRANTS.splitlines()
+def test_the_ack_grants_are_the_two_lines_grants_sql_carries() -> None:
+    acks = [line for line in GRANTS.splitlines() if "spine_mask_acks" in line]
+    assert acks == list(ACK_GRANTS)
 
 
 def test_the_replay_reads_only_what_the_jobs_role_is_granted(
@@ -132,14 +140,20 @@ def test_the_replay_reads_only_what_the_jobs_role_is_granted(
         report.dispose()
 
 
-@pytest.mark.parametrize("without", ["INSERT", "UPDATE"])
+@pytest.mark.parametrize(
+    ("line", "short"),
+    [
+        (ACK_INSERT_GRANT, "GRANT SELECT ON spine_mask_acks TO media_report;"),  # no INSERT
+        (ACK_UPDATE_GRANT, ""),  # no UPDATE
+    ],
+)
 def test_the_ack_needs_insert_and_update_on_spine_mask_acks(
     empty_database_url: str,  # noqa: F811
-    without: str,
+    line: str,
+    short: str,
 ) -> None:
-    short = ACK_GRANT.replace(f", {without}", "")
-    assert short != ACK_GRANT
-    report_url = _grant(empty_database_url, GRANTS.replace(ACK_GRANT, short))
+    assert line in GRANTS
+    report_url = _grant(empty_database_url, GRANTS.replace(line, short))
     owner = create_engine(empty_database_url)
     fake = FakeSpine()
     with Session(owner, expire_on_commit=False) as db:
@@ -159,5 +173,52 @@ def test_the_ack_needs_insert_and_update_on_spine_mask_acks(
                 connect=lambda: SpineMediaClient(open_channel(url)),
                 emit=lambda _line: None,
             )
+    finally:
+        report.dispose()
+
+
+def test_the_ack_grant_refuses_a_key_rewrite_and_a_delete(
+    as_media_report: tuple[str, str],
+) -> None:
+    owner_url, report_url = as_media_report
+    owner = create_engine(owner_url)
+    with owner.begin() as conn:
+        conn.execute(text("INSERT INTO spine_mask_acks VALUES ('a', 'mask-v1', 'm', now(), 1)"))
+        # the read-back U3 runs before the repin (U3-grants.md section 4)
+        table = conn.execute(
+            text(
+                "SELECT p, has_table_privilege('media_report', 'spine_mask_acks', p)"
+                " FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS p"
+            )
+        ).all()
+        columns = conn.execute(
+            text(
+                "SELECT c, has_column_privilege('media_report', 'spine_mask_acks', c, 'UPDATE')"
+                " FROM unnest(ARRAY['source_sha256', 'pipeline_version', 'mask_sha256',"
+                " 'acked_at', 'run_id']) AS c"
+            )
+        ).all()
+    owner.dispose()
+    assert dict(table) == {"SELECT": True, "INSERT": True, "UPDATE": False, "DELETE": False}
+    assert dict(columns) == {
+        "source_sha256": False,
+        "pipeline_version": False,
+        "mask_sha256": True,
+        "acked_at": True,
+        "run_id": True,
+    }
+    report = create_engine(report_url)
+    try:
+        with report.connect() as conn:
+            conn.execute(text("UPDATE spine_mask_acks SET mask_sha256 = 'n', run_id = 2"))
+            conn.rollback()  # the upsert's own columns: allowed
+            for statement in (
+                "UPDATE spine_mask_acks SET source_sha256 = 'x'",
+                "UPDATE spine_mask_acks SET pipeline_version = 'x'",
+                "DELETE FROM spine_mask_acks",
+            ):
+                with pytest.raises(ProgrammingError, match="permission denied"):
+                    conn.execute(text(statement))
+                conn.rollback()
     finally:
         report.dispose()
