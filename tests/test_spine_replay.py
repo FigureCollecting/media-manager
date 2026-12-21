@@ -421,7 +421,7 @@ def test_an_original_the_spine_has_no_depiction_for_is_an_orphan_not_a_failure(
     assert batch["ReportMask"]["unregistered"] == 0 and batch["ReportMask"]["refused"] == {}
     counts = db_session.execute(select(SpineReportRun)).scalar_one().counts
     assert counts["orphan"] == 5 and counts["ReportMask.orphan"] == 2
-    assert "ReportMask.unregistered" not in counts
+    assert counts["ReportMask.unregistered"] == 0  # recorded at 0 (MMREPORT-DELTA)
 
 
 def test_a_mask_whose_landed_derivative_the_spine_still_lacks_is_unregistered_exit_1(

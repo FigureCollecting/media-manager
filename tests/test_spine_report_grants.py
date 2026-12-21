@@ -36,19 +36,24 @@ GRANT SELECT (id, image_id, deleted_at) ON image_versions TO media_report;
 GRANT SELECT ON public_objects, public_object_images, image_masks TO media_report;
 GRANT SELECT, INSERT, UPDATE ON spine_report_runs TO media_report;
 GRANT SELECT, INSERT, DELETE ON spine_mask_withdrawals TO media_report;
+GRANT SELECT, INSERT, UPDATE ON spine_mask_acks TO media_report;
 GRANT USAGE ON SEQUENCE spine_report_runs_id_seq TO media_report;
 """
+
+#: MMREPORT-DELTA: the line fc-infra's grants.sql carries for the ack ledger
+#: (the ack is an INSERT ... ON CONFLICT DO UPDATE, so both are needed).
+ACK_GRANT = "GRANT SELECT, INSERT, UPDATE ON spine_mask_acks TO media_report;"
 
 
 def _no_channel() -> SpineMediaClient:
     raise AssertionError("a dry run opens no channel")
 
 
-@pytest.fixture()
-def as_media_report(empty_database_url: str) -> Iterator[tuple[str, str]]:  # noqa: F811
-    up = _run_alembic("upgrade", "head", database_url=empty_database_url)
+def _grant(database_url: str, grants: str) -> str:
+    """Migrate to head, grant ``grants`` to media_report; its URL."""
+    up = _run_alembic("upgrade", "head", database_url=database_url)
     assert up.returncode == 0, up.stdout + up.stderr
-    owner = create_engine(empty_database_url, isolation_level="AUTOCOMMIT")
+    owner = create_engine(database_url, isolation_level="AUTOCOMMIT")
     with owner.connect() as conn:
         conn.execute(
             text(
@@ -56,11 +61,19 @@ def as_media_report(empty_database_url: str) -> Iterator[tuple[str, str]]:  # no
                 "THEN CREATE ROLE media_report LOGIN PASSWORD 'r'; END IF; END $$"
             )
         )
-        for statement in filter(str.strip, GRANTS.split(";")):
+        for statement in filter(str.strip, grants.split(";")):
             conn.execute(text(statement))
     owner.dispose()
-    report_url = empty_database_url.replace("postgres:postgres@", "media_report:r@", 1)
-    yield empty_database_url, report_url
+    return database_url.replace("postgres:postgres@", "media_report:r@", 1)
+
+
+@pytest.fixture()
+def as_media_report(empty_database_url: str) -> Iterator[tuple[str, str]]:  # noqa: F811
+    yield empty_database_url, _grant(empty_database_url, GRANTS)
+
+
+def test_the_ack_grant_is_the_one_line_grants_sql_carries() -> None:
+    assert ACK_GRANT in GRANTS.splitlines()
 
 
 def test_the_replay_reads_only_what_the_jobs_role_is_granted(
@@ -90,14 +103,61 @@ def test_the_replay_reads_only_what_the_jobs_role_is_granted(
             assert code == rp.EXIT_DONE, lines
             batch = next(line for line in lines if line["event"] == "batch")
             assert batch["matched"] == 3 and batch["ReportMask"]["stored"] == 1
+            assert batch["ReportMask"]["acked_now"] == 1
             dry = rp.run_replay(
                 db, rp.ReplayConfig(dry_run=True), connect=_no_channel, emit=lines.append
             )
             assert dry == rp.EXIT_DONE
+            # MMREPORT-DELTA: a new capture of the copy makes run 2 send its acked
+            # mask again (R2), so the upsert meets its own row: ON CONFLICT DO UPDATE
+            fake.depict(live["origin"])
+            lines.clear()
+            code = rp.run_replay(
+                db,
+                rp.ReplayConfig(),
+                connect=lambda: SpineMediaClient(open_channel(url)),
+                emit=lines.append,
+            )
+            assert code == rp.EXIT_DONE, lines
+            batch = next(line for line in lines if line["event"] == "batch")
+            assert batch["ReportMask"]["calls"] == 1 and batch["ReportMask"]["acked_now"] == 1
+            acks = db.execute(text("SELECT run_id FROM spine_mask_acks")).scalars().all()
+            assert acks == [2]  # the row run 1 wrote, updated by run 2
         with report.connect() as conn:
             for column, table in (("mime", "images"), ("storage_key", "image_versions")):
                 with pytest.raises(ProgrammingError, match="permission denied"):
                     conn.execute(text(f"SELECT {column} FROM {table} LIMIT 1"))
                 conn.rollback()
+    finally:
+        report.dispose()
+
+
+@pytest.mark.parametrize("without", ["INSERT", "UPDATE"])
+def test_the_ack_needs_insert_and_update_on_spine_mask_acks(
+    empty_database_url: str,  # noqa: F811
+    without: str,
+) -> None:
+    short = ACK_GRANT.replace(f", {without}", "")
+    assert short != ACK_GRANT
+    report_url = _grant(empty_database_url, GRANTS.replace(ACK_GRANT, short))
+    owner = create_engine(empty_database_url)
+    fake = FakeSpine()
+    with Session(owner, expire_on_commit=False) as db:
+        live = seed_copy(db, "pg-ack")
+    fake.depict(live["origin"])
+    owner.dispose()
+    report = create_engine(report_url)
+    try:
+        with (
+            serve(fake) as url,
+            Session(report, expire_on_commit=False) as db,
+            pytest.raises(ProgrammingError, match="permission denied for table spine_mask_acks"),
+        ):
+            rp.run_replay(
+                db,
+                rp.ReplayConfig(),
+                connect=lambda: SpineMediaClient(open_channel(url)),
+                emit=lambda _line: None,
+            )
     finally:
         report.dispose()

@@ -53,6 +53,22 @@ def test_a_dry_run_needs_no_spine_and_writes_nothing(
     engine.dispose()
 
 
+@pytest.mark.parametrize(("argv", "full"), [([], False), (["--full"], True)])
+def test_full_resends_every_mask(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    full: bool,
+) -> None:
+    sandbox, _ = _sandbox(tmp_path, "a")
+    monkeypatch.delenv("SPINE_MEDIA_URL", raising=False)
+    assert cli.main(["--sandbox", sandbox, "--dry-run", *argv]) == 0
+    plan = _event(_lines(capsys.readouterr().out), "app.plan")
+    assert plan["full"] is full
+    assert plan["full_shard"] == (None if full else 0)
+
+
 def test_a_run_reports_to_the_spine_named_by_the_environment(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
