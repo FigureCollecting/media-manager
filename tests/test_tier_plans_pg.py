@@ -65,6 +65,7 @@ pytestmark = [
 ]
 
 BEFORE = "0010_drop_prefix_indexes"
+#: 0011 itself (the chain's head moved on with 0012): its tests migrate to it by name
 HEAD = "0011_add_public_tiers"
 
 #: Five rungs for every public object the plan guard's fill made, a ledger
@@ -345,7 +346,7 @@ def test_0011_adds_the_two_tables_and_changes_no_other(
     engine = create_engine(empty_database_url)
     try:
         old_tables, old_indexes = _schema_snapshot(engine)
-        up = _run_alembic("upgrade", "head", database_url=empty_database_url)
+        up = _run_alembic("upgrade", HEAD, database_url=empty_database_url)
         assert up.returncode == 0, up.stdout + up.stderr
         assert _version(empty_database_url) == HEAD
         new_tables, new_indexes = _schema_snapshot(engine)
@@ -406,7 +407,7 @@ def test_0011_offline_sql_is_two_creates_in_one_transaction(pg_admin_url: str) -
 
 def _under_the_jobs_timeout(url: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["alembic", "upgrade", "head"],
+        ["alembic", "upgrade", HEAD],
         cwd=REPO_ROOT,
         env={**os.environ, "DATABASE_URL": url, "PGOPTIONS": "-c lock_timeout=1s"},
         capture_output=True,
