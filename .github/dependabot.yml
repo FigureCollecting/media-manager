@@ -1,0 +1,13 @@
+# Keeps the pinned actions current: one grouped PR a month, commit and version
+# comment together, for releases at least two weeks old.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ["*"]

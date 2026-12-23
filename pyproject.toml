@@ -50,6 +50,8 @@ types-protobuf = "7.35.1.20260906"
 # Validates log lines against fc-shared's published log-shape schema (tests only).
 jsonschema = "^4.26.0"
 pytest-timeout = "^2.4.0"
+# Reads the workflow files in tests/test_workflow_pins.py.
+pyyaml = "^6.0.3"
 
 # Ruff config lives in ruff.toml, which takes precedence over any [tool.ruff]
 # table here -- keep it in one place to avoid divergent, silently-ignored config.

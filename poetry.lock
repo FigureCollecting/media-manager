@@ -3812,4 +3812,4 @@ test = ["pytest", "pytest-cov"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "353c3b84ea8dac90f7126a97b28e9554fa9e2fb8d4ec334d06269240cbf39fcb"
+content-hash = "4172a37762925aa478026f4e721156ec94529df0d6adb84e62f72047979f7c03"
