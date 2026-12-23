@@ -2,27 +2,35 @@
 
 - Each `uses:` names a full commit, with its release as a comment on the same
   line (Dependabot updates both).
+- A job's container and service images, the image that builds ours and the images
+  handed to a build are named by digest. So is the syntax image of a Dockerfile.
+- Each file says at the top what its token may do.
 - The scan action installs one fixed scanner version.
-- A workflow that publishes or scans neither reads nor writes an Actions cache.
+- Only the files in MAY_CACHE may use an Actions cache, and those can publish
+  nothing: no write permission, no secret but the workflow's own token.
 - A file these rules cannot read fails, so nothing is skipped in silence.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+MAY_CACHE = {"build.yml", "codeql.yml"}
 
 SCANNER = "aquasecurity/trivy-action"
 
-# The actions a publishing or scanning workflow may use, each with the input
-# that turns its default cache off (None: it has no cache of its own). For a
-# new action, read its action.yml first and then add it here.
+# The actions a workflow outside MAY_CACHE may use, each with the input that
+# turns its default cache off (None: it has no cache of its own). For a new
+# action, read its action.yml first and then add it here.
 CACHE_SWITCH: dict[str, str | None] = {
     "actions/checkout": None,
     "docker/build-push-action": None,
@@ -33,12 +41,8 @@ CACHE_SWITCH: dict[str, str | None] = {
     SCANNER: "cache",
 }
 
-PUBLISH_SCOPES = ("attestations", "contents", "id-token", "packages")
-PUBLISH_COMMAND = re.compile(
-    r"\b(docker|npm|pnpm|yarn|poetry|twine|uv|oras|skopeo|crane|gh release)\b"
-    r".*\b(push|publish|upload|copy|create)\b|--push\b"
-)
 CACHE_IN_COMMAND = re.compile(r"--cache-(from|to)\b|\btype=gha\b")
+IMAGE = r"[^@\s]+@sha256:[0-9a-f]{64}"
 
 
 class Unreadable(Exception):
@@ -79,40 +83,40 @@ def _inputs(step: dict[str, Any]) -> dict[str, str]:
     return {key.lower(): str(value).strip() for key, value in (step.get("with") or {}).items()}
 
 
-def _off(value: str | None) -> bool:
-    return value is not None and value.lower() == "false"
-
-
 def _pin_problems(text: str, step: dict[str, Any]) -> list[str]:
     ref = str(step["uses"])
     if ref.startswith("./.github/workflows/"):
         return []  # same commit as this file, and read by this test
-    if not re.fullmatch(
-        r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}", ref
-    ):
+    if not re.fullmatch(rf"[\w.-]+(/[\w.-]+)+@[0-9a-f]{{40}}|docker://{IMAGE}", ref):
         return [f"unpinned: {ref}"]
     pinned = re.compile(rf"uses: {re.escape(ref)} # v\d+\.\d+\.\d+$")
-    if all(pinned.search(line) for line in text.splitlines() if ref in line):
+    lines = [line for line in text.splitlines() if ref in line]
+    if lines and all(pinned.search(line) for line in lines):
         return []
     return [f"no release comment: {ref}"]
 
 
-def _publishes(doc: dict[str, Any], steps: list[dict[str, Any]]) -> bool:
-    for holder in [doc, *doc["jobs"].values()]:
-        granted = holder.get("permissions")
-        if granted == "write-all":
-            return True
-        if isinstance(granted, dict) and any(granted.get(s) == "write" for s in PUBLISH_SCOPES):
-            return True
-    for step in steps:
-        inputs = _inputs(step)
-        if _action(step) == "docker/login-action" or not _off(inputs.get("push", "false")):
-            return True
-        if re.search(r"push=true|type=registry", inputs.get("outputs", "")):
-            return True
-        if PUBLISH_COMMAND.search(str(step.get("run", ""))):
-            return True
-    return False
+def _image_problems(job: dict[str, Any]) -> list[str]:
+    services = job.get("services") or {}
+    if not isinstance(services, dict):
+        return [f"image not by digest: services {services}"]
+    images = [*services.values(), *([job["container"]] if "container" in job else [])]
+    names = [image.get("image") if isinstance(image, dict) else image for image in images]
+    return [f"image not by digest: {n}" for n in names if not re.fullmatch(IMAGE, str(n))]
+
+
+def _build_problems(step: dict[str, Any]) -> list[str]:
+    inputs = _inputs(step)
+    found: list[str] = []
+    if _action(step) == "docker/setup-buildx-action":
+        images = re.findall(r"^\s*image=(.*)$", inputs.get("driver-opts", ""), re.MULTILINE)
+        if not images or not all(re.fullmatch(IMAGE, image.strip()) for image in images):
+            found.append("builder image not by digest")
+    for line in inputs.get("build-contexts", "").splitlines():
+        source = line.partition("=")[2].strip()
+        if not re.fullmatch(rf"docker-image://{IMAGE}|\.[^:@$]*", source):
+            found.append(f"build context not fixed: {line}")
+    return found
 
 
 def _cache_problems(step: dict[str, Any]) -> list[str]:
@@ -124,7 +128,7 @@ def _cache_problems(step: dict[str, Any]) -> list[str]:
     problems = [
         f"cache: {action} sets {key}"
         for key, value in inputs.items()
-        if "cache" in key and not key.startswith("no-cache") and not _off(value)
+        if "cache" in key and not key.startswith("no-cache") and value.lower() != "false"
     ]
     switch = CACHE_SWITCH[action]
     if switch and switch not in inputs:
@@ -132,23 +136,67 @@ def _cache_problems(step: dict[str, Any]) -> list[str]:
     return problems
 
 
-def problems(text: str) -> list[str]:
+def _strings(node: Any) -> Iterator[str]:
+    """Every key and every value below a node."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
+    else:
+        yield str(node)
+
+
+def _could_publish(doc: dict[str, Any]) -> list[str]:
+    """What a file that may cache must not have."""
+    found: list[str] = []
+    for holder in [doc, *doc["jobs"].values()]:
+        granted = holder.get("permissions")
+        scopes = granted if isinstance(granted, dict) else {"permissions": granted}
+        found += [
+            f"may cache, but can write: {scope}"
+            for scope, level in scopes.items()
+            if level in ("write", "write-all") and scope != "security-events"
+        ]
+    for text in _strings(doc):
+        rest = text.replace("secrets.GITHUB_TOKEN", "")
+        if text == "secrets" or ("${{" in text and re.search(r"\bsecrets\b", rest, re.IGNORECASE)):
+            found.append(f"may cache, but holds a secret: {text}")
+    return found
+
+
+def problems(text: str, may_cache: bool = False) -> list[str]:
     try:
         doc, steps = _load(text)
     except Unreadable as exc:
         return [f"cannot read: {exc}"]
     found: list[str] = []
+    if not isinstance(doc.get("permissions"), dict):
+        found.append("no list of permissions at the top")
+    for job in doc["jobs"].values():
+        found += _image_problems(job)
     for step in steps:
         if "uses" in step:
-            found += _pin_problems(text, step)
+            found += _pin_problems(text, step) + _build_problems(step)
         if _action(step) == SCANNER and not re.fullmatch(
             r"v\d+\.\d+\.\d+", _inputs(step).get("version", "")
         ):
             found.append("scanner version not fixed")
-    if _publishes(doc, steps) or any(_action(step) == SCANNER for step in steps):
-        for step in steps:
+        if not may_cache:
             found += _cache_problems(step)
-    return found
+    return found + (_could_publish(doc) if may_cache else [])
+
+
+def _syntax_problems(dockerfile: str) -> list[str]:
+    images = re.findall(r"^\s*(?:#|//)\s*syntax\s*=(.*)$", dockerfile, re.MULTILINE | re.IGNORECASE)
+    return [f"syntax image not by digest:{i}" for i in images if not re.fullmatch(IMAGE, i.strip())]
+
+
+def _dockerfiles() -> list[Path]:
+    found = (p for p in ROOT.rglob("*") if p.is_file() and "dockerfile" in p.name.lower())
+    return sorted(p for p in found if not p.relative_to(ROOT).parts[0].startswith("."))
 
 
 def _files() -> list[Path]:
@@ -156,33 +204,43 @@ def _files() -> list[Path]:
 
 
 def test_the_workflow_files_are_found() -> None:
-    assert {"build.yml", "codeql.yml", "ghcr-publish.yml", "security-scan.yml"} <= {
-        p.name for p in _files()
-    }
+    assert {"ghcr-publish.yml", "security-scan.yml"} | MAY_CACHE <= {p.name for p in _files()}
+
+
+def test_the_publish_and_scan_files_may_not_cache() -> None:
+    assert not MAY_CACHE & {"ghcr-publish.yml", "security-scan.yml"}
 
 
 @pytest.mark.parametrize("path", _files(), ids=lambda p: p.name)
 def test_workflow_follows_the_rules(path: Path) -> None:
-    assert problems(path.read_text(encoding="utf-8")) == []
+    assert problems(path.read_text(encoding="utf-8"), path.name in MAY_CACHE) == []
 
 
-def test_the_publishing_workflow_is_recognised() -> None:
-    assert _publishes(*_load((WORKFLOWS / "ghcr-publish.yml").read_text(encoding="utf-8")))
+def test_the_dockerfiles_are_found() -> None:
+    assert {"Dockerfile.api", "Dockerfile.worker"} <= {p.name for p in _dockerfiles()}
 
 
-# --- The rules themselves, on small made-up workflows ---
+@pytest.mark.parametrize("path", _dockerfiles(), ids=lambda p: p.name)
+def test_dockerfile_follows_the_syntax_rule(path: Path) -> None:
+    assert _syntax_problems(path.read_text(encoding="utf-8")) == []
+
+
+# --- The rules themselves, on small made-up files ---
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
+DIGEST = f"sha256:{'a' * 64}"
 CHECKOUT = f"uses: actions/checkout@{SHA} # v7.0.1"
 BUILD = f"uses: docker/build-push-action@{SHA} # v7.4.0"
 BUILDX = f"uses: docker/setup-buildx-action@{SHA} # v4.4.1"
 SCAN = f"uses: {SCANNER}@{SHA} # v0.36.0"
-PUBLISH = "permissions: {packages: write}\n"
+CACHE = f"uses: actions/cache@{SHA} # v5.0.5"
+BUILDER = f"image=moby/buildkit:v0.35.2@{DIGEST}"
+READ = "permissions: {contents: read}\n"
 
 
-def _workflow(*steps: str, head: str = "") -> str:
+def _workflow(*steps: str, head: str = READ, job: str = "") -> str:
     body = "".join(f"      - {step}\n" for step in steps)
-    return f"{head}jobs:\n  one:\n    steps:\n{body}"
+    return f"{head}jobs:\n  one:\n{job}    steps:\n{body}"
 
 
 def _with(step: str, **inputs: str) -> str:
@@ -194,16 +252,37 @@ def _with(step: str, **inputs: str) -> str:
     "text",
     [
         _workflow(CHECKOUT, "run: make test"),
-        _workflow(_with(BUILD, push="false", cache_from="type=gha")),
-        _workflow(CHECKOUT, _with(BUILD, push="true", no_cache="true"), head=PUBLISH),
-        _workflow(_with(BUILDX, cache_binary="false"), head=PUBLISH),
+        _workflow(
+            _with(BUILD, push="true", no_cache="true"), head="permissions: {packages: write}\n"
+        ),
+        _workflow(CHECKOUT, head="permissions: {}\n"),
+        _workflow(_with(BUILDX, cache_binary="false", driver_opts=BUILDER)),
+        _workflow(_with(BUILD, build_contexts=f"a=docker-image://alpine@{DIGEST}")),
+        _workflow(_with(BUILD, build_contexts="|\n            a=.\n            b=../lib")),
         _workflow(_with(SCAN, version="v0.77.0", cache="'false'")),
-        _workflow(f"uses: docker://alpine@sha256:{'a' * 64} # v3.22.0"),
-        "jobs:\n  one:\n    uses: ./.github/workflows/build.yml\n",
+        _workflow(CHECKOUT, job=f"    container: node:24@{DIGEST}\n"),
+        _workflow(CHECKOUT, job=f"    services: {{db: {{image: 'postgres@{DIGEST}'}}}}\n"),
     ],
 )
 def test_a_good_workflow_passes(text: str) -> None:
     assert problems(text) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _workflow(CACHE, _with(BUILDX, driver_opts=BUILDER)),
+        _workflow(_with(BUILD, push="false", cache_from="type=gha")),
+        _workflow(f"uses: docker://alpine@{DIGEST} # v3.22.0"),
+        _workflow(CACHE, job="    permissions: read-all\n"),
+        _workflow(CACHE, head="permissions: {contents: read, security-events: write}\n"),
+        _workflow(CACHE, _with(CHECKOUT, token="${{ secrets.GITHUB_TOKEN }}")),
+        _workflow(CACHE, "run: echo no secrets here"),
+        f"{READ}jobs:\n  one:\n    uses: ./.github/workflows/build.yml\n",
+    ],
+)
+def test_a_good_caching_workflow_passes(text: str) -> None:
+    assert problems(text, may_cache=True) == []
 
 
 @pytest.mark.parametrize(
@@ -219,20 +298,47 @@ def test_a_good_workflow_passes(text: str) -> None:
         ("jobs:\n  one:\n    uses: some/repo/.github/workflows/x.yml@v1\n", "unpinned"),
         (_workflow(f"uses: actions/checkout@{SHA}"), "no release comment"),
         (_workflow(CHECKOUT, f"uses: actions/checkout@{SHA} # main"), "no release comment"),
+        (_workflow(f'uses: "actions\\x2fcheckout@{SHA}"'), "no release comment"),
+        # Images.
+        (_workflow(CHECKOUT, job="    container: node:24\n"), "image not by digest"),
+        (_workflow(CHECKOUT, job="    container: {image: node:24}\n"), "image not by digest"),
+        (_workflow(CHECKOUT, job="    container: {options: --init}\n"), "image not by digest"),
+        (_workflow(CHECKOUT, job="    container: node@sha256:abc\n"), "image not by digest"),
+        (_workflow(CHECKOUT, job="    services: {db: {image: x:1}}\n"), "image not by digest"),
+        (_workflow(CHECKOUT, job="    services: ${{ x }}\n"), "image not by digest"),
+        (_workflow(BUILDX), "builder image not by digest"),
+        (_workflow(_with(BUILDX, driver_opts="network=host")), "builder image not by digest"),
+        (_workflow(_with(BUILDX, driver_opts="image=x/y:v1")), "builder image not by digest"),
+        (
+            _workflow(
+                _with(BUILDX, driver_opts=f"|\n            {BUILDER}\n            image=x:1")
+            ),
+            "builder image not by digest",
+        ),
+        (_workflow(_with(BUILD, build_contexts="a=docker-image://x:1")), "context not fixed"),
+        (_workflow(_with(BUILD, build_contexts="a=https://x.y/z.git")), "context not fixed"),
+        (_workflow(_with(BUILD, build_contexts="a=github.com/x/y")), "context not fixed"),
+        # Permissions.
+        (_workflow(CHECKOUT, head=""), "no list of permissions"),
+        (_workflow(CHECKOUT, head="permissions: read-all\n"), "no list of permissions"),
+        (
+            _workflow(CHECKOUT, head="", job="    permissions: {contents: read}\n"),
+            "no list of permissions",
+        ),
         # The scanner's own version.
         (_workflow(_with(SCAN, cache="false")), "scanner version not fixed"),
         (_workflow(_with(SCAN, cache="false", version="latest")), "scanner version not fixed"),
-        # Caches, by each way a workflow can count as publishing.
-        (_workflow(_with(BUILD, cache_from="type=gha"), head=PUBLISH), "cache:"),
-        (_workflow(_with(BUILD, cache_to="type=gha"), head="permissions: write-all\n"), "cache:"),
-        (_workflow(_with(BUILD, push="true", cache_from="type=gha")), "cache:"),
-        (_workflow(_with(BUILD, outputs="type=registry", cache_from="type=gha")), "cache:"),
-        (_workflow("run: npm publish", BUILDX), "cache:"),
-        (_workflow(f"uses: docker/login-action@{SHA} # v4.8.0", BUILDX), "cache:"),
-        (_workflow(_with(BUILDX, cache_binary="true"), head=PUBLISH), "cache:"),
-        (_workflow(_with(SCAN, version="v0.77.0")), "cache:"),
-        (_workflow("run: docker build --cache-from type=gha .", head=PUBLISH), "cache in a"),
-        (_workflow(f"uses: actions/cache@{SHA} # v5.0.5", head=PUBLISH), "not known"),
+        # Caches.
+        (_workflow(_with(BUILD, cache_from="type=gha")), "build-push-action sets cache-from"),
+        (_workflow(_with(BUILD, cache_to="type=gha")), "build-push-action sets cache-to"),
+        (_workflow(_with(BUILDX, cache_binary="true")), "setup-buildx-action sets cache-binary"),
+        (_workflow(BUILDX), "setup-buildx-action needs cache-binary"),
+        (_workflow(_with(SCAN, version="v0.77.0")), "trivy-action needs cache"),
+        (_workflow("run: docker build --cache-from x ."), "cache in a command"),
+        (_workflow("run: docker build --cache-to x ."), "cache in a command"),
+        (_workflow("run: ./build.sh type=gha"), "cache in a command"),
+        (_workflow(CACHE), "not known"),
+        ("jobs:\n  one:\n    uses: ./.github/workflows/build.yml\n", "not known"),
         # Files the rules cannot read.
         ("jobs: [", "cannot read"),
         ("", "cannot read"),
@@ -246,3 +352,46 @@ def test_a_good_workflow_passes(text: str) -> None:
 )
 def test_a_bad_workflow_fails(text: str, expected: str) -> None:
     assert any(expected in problem for problem in problems(text)), problems(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (_workflow(CACHE, head="permissions: write-all\n"), "can write"),
+        (_workflow(CACHE, head="permissions: {packages: write}\n"), "can write: packages"),
+        (_workflow(CACHE, head="permissions: {contents: write}\n"), "can write: contents"),
+        (_workflow(CACHE, head="permissions: {id-token: write}\n"), "can write: id-token"),
+        (_workflow(CACHE, job="    permissions: {attestations: write}\n"), "can write: attest"),
+        (_workflow(CACHE, job="    permissions: write-all\n"), "can write"),
+        (_workflow(CACHE, "run: x ${{ secrets.OTHER }}"), "holds a secret"),
+        (_workflow(CACHE, "run: x ${{ Secrets['OTHER'] }}"), "holds a secret"),
+        (_workflow(CACHE, _with(CHECKOUT, token="${{ secrets.OTHER }}")), "holds a secret"),
+        (_workflow(CACHE, head="env: {A: '${{ toJSON(secrets) }}'}\n"), "holds a secret"),
+        (
+            "jobs:\n  one:\n    uses: ./.github/workflows/x.yml\n    secrets: inherit\n",
+            "holds a secret",
+        ),
+        # The other rules hold there too.
+        (_workflow("uses: actions/cache@v5"), "unpinned"),
+        (_workflow(CACHE, job="    container: node:24\n"), "image not by digest"),
+    ],
+)
+def test_a_bad_caching_workflow_fails(text: str, expected: str) -> None:
+    found = problems(text, may_cache=True)
+    assert any(expected in problem for problem in found), found
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "bad"),
+    [
+        ("FROM scratch\n", 0),
+        ("# the syntax of this file\nFROM scratch\n", 0),
+        (f"# syntax=docker/dockerfile:1@{DIGEST}\nFROM scratch\n", 0),
+        ("# syntax=docker/dockerfile:1\nFROM scratch\n", 1),
+        ("# escape=`\n#Syntax = docker/dockerfile:1\nFROM scratch\n", 1),
+        ("// syntax=docker/dockerfile:1\nFROM scratch\n", 1),
+        (f"# syntax=x@{DIGEST}\n# syntax=docker/dockerfile:1\nFROM scratch\n", 1),
+    ],
+)
+def test_the_syntax_rule(dockerfile: str, bad: int) -> None:
+    assert len(_syntax_problems(dockerfile)) == bad

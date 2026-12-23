@@ -1,5 +1,8 @@
 # Keeps the pinned actions current: one grouped PR a month, commit and version
-# comment together, for releases at least two weeks old.
+# comment together, for releases at least two weeks old. Not covered, raise by
+# hand: the Trivy version, the BuildKit image and the syntax image at the top of
+# Dockerfile.worker. BuildKit at least v0.35.2, the release that fixes
+# GHSA-vwjg-v86h-w7hx and GHSA-43mw-2ggh-m759.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
