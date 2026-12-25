@@ -110,6 +110,11 @@ class OkResponse(BaseModel):
     ok: bool
 
 
+class GalleryRemovalResponse(OkResponse):
+    #: how many links of the image this delete removed from the figure
+    removed: int
+
+
 class ExposeSafeAltRequest(BaseModel):
     age_rating: int = 0
     blur_spec: dict[str, Any] | None = None

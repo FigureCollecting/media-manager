@@ -6,6 +6,7 @@ soft delete, reorder, and Celery task orchestration.
 
 from __future__ import annotations
 
+import datetime as dt
 import io
 import ipaddress
 import socket
@@ -461,6 +462,40 @@ class TestGalleryDeleteImage:
 
         db_session.refresh(g)
         assert g.deleted_at is not None
+
+    def test_one_delete_takes_every_link_of_the_figure_and_only_its_own(
+        self, client: TestClient, auth_headers: dict, db_session: Session
+    ) -> None:
+        """An image can have a link per address; it is off the figure when
+        all are, and stays on every other figure."""
+        from app.models import FigureGallery
+
+        images = [ImageModel(sha256=c * 64, storage_key=f"gal/{c}.png") for c in "ab"]
+        db_session.add_all(images)
+        db_session.flush()
+        old = dt.datetime(2026, 11, 1, tzinfo=dt.UTC)
+        links = [
+            FigureGallery(
+                figure_id=figure, source_url=url, image_id=image.id, source="mfc", deleted_at=gone
+            )
+            for figure, url, image, gone in (
+                ("mfc-1", "https://a.example/1", images[0], None),
+                ("mfc-1", "https://b.example/1", images[0], None),
+                ("mfc-1", "https://c.example/1", images[0], old),
+                ("mfc-2", "https://a.example/1", images[0], None),
+                ("mfc-1", "https://a.example/2", images[1], None),
+            )
+        ]
+        db_session.add_all(links)
+        db_session.commit()
+
+        path = f"/galleries/mfc-1/images/{images[0].id}"
+        resp = client.delete(path, headers=auth_headers)
+        assert (resp.status_code, resp.json()) == (200, {"ok": True, "removed": 2})
+        db_session.expire_all()
+        assert [link.deleted_at is not None for link in links] == [True, True, True, False, False]
+        assert links[2].deleted_at.replace(tzinfo=dt.UTC) == old  # its own time is kept
+        assert client.delete(path, headers=auth_headers).status_code == 404
 
     def test_delete_nonexistent_returns_404(self, client: TestClient, auth_headers: dict) -> None:
         resp = client.delete("/galleries/mfc-nope/images/9999", headers=auth_headers)

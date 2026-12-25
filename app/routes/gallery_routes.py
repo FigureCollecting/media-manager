@@ -14,12 +14,14 @@ from ..schemas import (
     DisplayMetaResponse,
     GalleryDetailResponse,
     GalleryImageSummary,
+    GalleryRemovalResponse,
     IngestGalleryRequest,
     IngestGalleryResponse,
     OkResponse,
     ReorderGalleryRequest,
 )
 from ..url_guard import _validate_ingest_url
+from ..workers.mask_seed import lock_images
 from ..workers.tasks import ingest_gallery_images
 
 router = APIRouter(prefix="/galleries", tags=["galleries"])
@@ -164,30 +166,37 @@ def get_gallery_display_meta(
     )
 
 
-@router.delete("/{figure_id}/images/{image_id}", response_model=OkResponse)
+@router.delete("/{figure_id}/images/{image_id}", response_model=GalleryRemovalResponse)
 def delete_gallery_image(
     figure_id: str,
     image_id: int,
     db: Session = Depends(get_db),  # noqa: B008
     ctx: AuthCtx = Depends(require_auth_ctx),  # noqa: B008
-) -> OkResponse:
+) -> GalleryRemovalResponse:
+    """Take the image off the figure: every live link it has there, one per
+    address. Its links to other figures stay."""
     # TODO(C1): galleries are fully open to any authenticated caller
     # (FigureGallery has no owner column); needs the grant model. Do NOT add a
     # service-only stopgap -- it would break the ingest flow.
-    entry = (
+    lock_images(db, [image_id], removing=True)  # first, so a link being written is read below
+    entries = (
         db.query(FigureGallery)
         .filter(
             FigureGallery.figure_id == figure_id,
             FigureGallery.image_id == image_id,
             FigureGallery.deleted_at.is_(None),
         )
-        .first()
+        .order_by(FigureGallery.id)
+        .with_for_update()
+        .all()
     )
-    if not entry:
+    if not entries:
         raise HTTPException(status_code=404, detail="not found")
-    entry.deleted_at = dt.datetime.now(dt.UTC)
+    now = dt.datetime.now(dt.UTC)
+    for entry in entries:
+        entry.deleted_at = now
     db.commit()
-    return OkResponse(ok=True)
+    return GalleryRemovalResponse(ok=True, removed=len(entries))
 
 
 @router.post("/{figure_id}/reorder", response_model=OkResponse)

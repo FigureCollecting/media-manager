@@ -924,7 +924,8 @@ def test_the_display_feed_reports_enqueues_and_purges_on_postgres(empty_database
 
 #: The two indexes 0010 drops: each is the leading column of a UNIQUE index
 #: its readers move to (uq_image_version_no (image_id, version_no),
-#: uq_figure_source_url (figure_id, source_url)) at the same buffer counts.
+#: uq_figure_source_url (figure_id, source_url), which 0013 widens by image_id)
+#: at the same buffer counts.
 PREFIX_INDEXES = {
     ("image_versions", "ix_image_versions_image_id_visibility"),
     ("figure_galleries", "ix_figure_galleries_figure_id"),
@@ -932,7 +933,7 @@ PREFIX_INDEXES = {
 #: What they leave the readers (never dropped: integrity, and the readers' index).
 WIDER_INDEXES = {
     ("image_versions", "uq_image_version_no"),
-    ("figure_galleries", "uq_figure_source_url"),
+    ("figure_galleries", "uq_figure_source_url_image"),
 }
 
 
