@@ -13,10 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
+from app.models import FigureGallery
 from app.routes.gallery_routes import delete_gallery_image
 from app.workers.mask_policy import ImageOrigin
 from app.workers.mask_seed import link_state, record_origin
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -257,12 +258,17 @@ def test_a_removal_under_way_is_waited_for_and_seen(filled: tuple[str, Engine]) 
     assert _migrate(url, "upgrade", "head").returncode == 0
     with Session(engine) as seed, engine.connect() as remover, ThreadPoolExecutor(1) as pool:
         assert link_state(seed, 1, "f9", ELSEWHERE.url or "")[0] == "free"  # as it stood
+        in_session = seed.execute(
+            select(FigureGallery).where(FigureGallery.image_id == 1)
+        ).scalars()
+        as_it_stood = list(in_session)  # kept, so the session has it still
         remover.execute(REMOVE)
         decided = pool.submit(record_origin, seed, 1, "f9", ELSEWHERE)
         time.sleep(0.5)
         waited = not decided.done()
         remover.commit()
         assert decided.result(timeout=20) == "removed" and waited
+        assert as_it_stood[0].deleted_at is not None  # read again, over what the session had
         seed.commit()
     assert _links_of_one(engine) == [True]
 

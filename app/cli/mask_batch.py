@@ -196,6 +196,12 @@ from ..workers.raw_source import (
 )
 from ..workers.raw_source import decode_stored as _decode
 from ..workers.stage_timing import STAGES, DatabaseSeconds, StageTimings, timed
+from .origin_export import (
+    ALL_PREFIXES,
+    empty_originals_sql,
+    origins_outcomes_sql,
+    origins_worklist_sql,
+)
 
 #: The scraper's roll windows (minutes of the hour): no chunk runs in them.
 DEFAULT_BUSY_WINDOWS = "03-26,41-43,50-56"
@@ -2295,6 +2301,12 @@ def _sql(args: argparse.Namespace) -> int:
             sql = ross_worklist_sql(Path(args.heads).read_text().splitlines())
         elif args.query == "official-gallery-worklist":
             sql = official_gallery_worklist_sql(args.shard)
+        elif args.query == "empty-originals":
+            sql = empty_originals_sql()
+        elif args.query == "origins-worklist":
+            sql = origins_worklist_sql(args.prefix or ALL_PREFIXES)
+        elif args.query == "origins-outcomes":
+            sql = origins_outcomes_sql(Path(args.originals).read_text().splitlines())
         elif args.query == "stores-worklist":
             sql = stores_worklist_sql(
                 args.since, scope=args.scope, sites=args.sites, rank=args.rank
@@ -2420,6 +2432,19 @@ def _parser() -> argparse.ArgumentParser:
         "official-gallery-worklist", help="spine db: MFC's official gallery list (GAL3)"
     )
     gallery.add_argument("--shard")
+    queries.add_parser("empty-originals", help="media db: originals with no gallery link")
+    origins = queries.add_parser(
+        "origins-worklist", help="spine db: every live capture, for masks record-origins"
+    )
+    origins.add_argument(
+        "--prefix",
+        action="append",
+        help="only the originals whose sha starts so (repeatable; default: all, 0 to f)",
+    )
+    outcomes = queries.add_parser(
+        "origins-outcomes", help="spine db: how many originals get their links or not, by reason"
+    )
+    outcomes.add_argument("--originals", required=True, help="empty-originals' output")
     stores = queries.add_parser(
         "stores-worklist", help="spine db: every site's images since an instant (SHOW1)"
     )

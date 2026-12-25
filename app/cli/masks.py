@@ -14,7 +14,19 @@
     python -m app.cli.masks [--sandbox DIR] restore-store SOURCE [--apply] [--backend ...]
     python -m app.cli.masks [--sandbox DIR] official-gallery --worklist FILE [--worklist FILE ...]
                                                              [--apply]
+    python -m app.cli.masks [--sandbox DIR] record-origins --worklist FILE [--worklist FILE ...]
+                                                           [--correct-classes]
+                                                           [--allow-refused N] [--apply]
+    python -m app.cli.masks [--sandbox DIR] requeue-refused [--apply]
 
+``record-origins`` writes the gallery links the images lack,
+from ``mask_batch sql origins-worklist``; its dry run counts them by kind,
+the links whose class is not the spine's, and the published masks that turn
+from served to refused and back, by reason and source. It writes nothing
+when more than ``--allow-refused`` (0) of them would turn to refused. The
+classes are corrected only with ``--correct-classes``. ``requeue-refused`` then clears
+the ``no_origin`` refusals that no longer hold, so the next mask run mints
+them (app.workers.origin_repair). Neither runs a model.
 ``run`` is a DRY RUN unless ``--apply``: it computes and prints every mask's
 outcome and grounding, and writes nothing. ``--apply`` needs a mask model
 (birefnet, birefnet-basekept, or one configured): the stub is dry run only. ``--sandbox DIR`` keeps the whole
@@ -95,8 +107,10 @@ from ..workers.matting import (
     StubMattingBackend,
     get_matting_backend,
 )
+from ..workers.origin_repair import record_missing_origins, requeue_refused
 from ..workers.withdrawal_limit import MAX_WITHDRAWAL_PERCENT, MAX_WITHDRAWALS, WithdrawalLimit
 from .mask_batch import read_worklists
+from .origin_export import OriginExport
 
 #: Grounding fields summarised as [min, max] over a run's measured masks.
 RANGE_FIELDS = (
@@ -283,6 +297,28 @@ def _official_gallery(db: Session, args: argparse.Namespace) -> dict[str, Any]:
     return {**report, "skipped_lines": skipped}
 
 
+def _origins(db: Session, args: argparse.Namespace) -> dict[str, Any]:
+    """record-origins and requeue-refused (app.workers.origin_repair). Both
+    judge by the grants, so neither runs without them."""
+    try:
+        require_store_grants()
+        if args.command == "requeue-refused":
+            return requeue_refused(db, dry_run=not args.apply)
+        if args.allow_refused < 0:
+            raise ValueError("--allow-refused must be 0 or more")
+        export = OriginExport([Path(p) for p in args.worklist], to_apply=args.apply)
+        report = record_missing_origins(
+            db,
+            export,
+            dry_run=not args.apply,
+            correct_classes=args.correct_classes,
+            allow_refused=args.allow_refused,
+        )
+        return {"export": export.summary, **report}
+    except (OSError, ValueError) as exc:  # not one whole export: read before anything is written
+        raise Refused(str(exc)) from exc
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m app.cli.masks", description=__doc__.split("\n")[0])
     p.add_argument("--sandbox", help="keep the lane in this directory (SQLite + local objects)")
@@ -348,6 +384,36 @@ def _parser() -> argparse.ArgumentParser:
     gallery.add_argument(
         "--apply", action="store_true", help="store the changes (default: dry run)"
     )
+
+    record = sub.add_parser(
+        "record-origins",
+        help="write the gallery links the images lack (dry run by default)",
+    )
+    record.add_argument(
+        "--worklist",
+        action="append",
+        required=True,
+        help="mask_batch sql origins-worklist output (repeatable)",
+    )
+    record.add_argument(
+        "--correct-classes",
+        action="store_true",
+        help="also give each link the spine's class where it differs (counted either way)",
+    )
+    record.add_argument(
+        "--allow-refused",
+        type=int,
+        default=0,
+        metavar="N",
+        help="write although up to N published masks turn from served to refused (default 0)",
+    )
+    record.add_argument("--apply", action="store_true", help="store the links (default: dry run)")
+
+    requeue = sub.add_parser(
+        "requeue-refused",
+        help="clear the no_origin refusals that no longer hold (dry run by default)",
+    )
+    requeue.add_argument("--apply", action="store_true", help="clear them (default: dry run)")
     return p
 
 
@@ -428,6 +494,8 @@ def _command(
             return _store_command(db, store, args)
         if args.command == "official-gallery":
             return _official_gallery(db, args)
+        if args.command in ("record-origins", "requeue-refused"):
+            return _origins(db, args)
         return _report(db, args.batch)
     finally:
         db.close()
