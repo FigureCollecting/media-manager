@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -96,7 +97,10 @@ def _listed(world: _World) -> list[str]:
 def _figure(db: Session, first: str, chain: tuple[str, ...]) -> None:
     """The figure ``first`` and where its merges lead: a status each, the
     next one merged into; ``loop``: back to the first."""
-    ids = [first, *(hashlib.md5(f"{first}{i}".encode()).hexdigest() for i in range(1, len(chain)))]
+    ids = [
+        first,
+        *(str(uuid.uuid5(uuid.NAMESPACE_OID, f"{first}{i}")) for i in range(1, len(chain))),
+    ]
     for i, status in enumerate(chain):
         into = ids[i + 1] if status == "merged" else first if status == "loop" else None
         db.execute(
