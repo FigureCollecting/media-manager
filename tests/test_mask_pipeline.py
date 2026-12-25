@@ -987,9 +987,10 @@ def test_a_capture_of_a_copys_own_pixels_waits_for_the_image_minting_that_copy(
 
 
 def test_images_of_one_gallery_link_wait_for_each_other(tmp_path: Path) -> None:
-    """Two pictures of one product under one URL: the seed links the product
-    to the first image only, as one image at a time does, because the second
-    waits for the first, however slow, before its first query."""
+    """Two pictures of one product under one URL: each image has its own link
+    (migration 0013), written in work-list order as one image at a time does.
+    The second still waits for the first, however slow, before its first
+    query: the seed reads every link of the product and URL to decide."""
     raw = _Raw(tmp_path / "raw")
     first = raw.add(100, 1, url=PICTURE)
     second = _stored(raw, _photo(108, 2), 1, url=PICTURE)  # another picture
@@ -1001,8 +1002,12 @@ def test_images_of_one_gallery_link_wait_for_each_other(tmp_path: Path) -> None:
     assert not any(k.startswith(_original_key(second)) for k in media.puts[:2])
     engine = _engine(tmp_path / "media.db")
     with Session(engine) as db:
-        (linked,) = db.execute(select(FigureGallery.image_id)).scalars()
-        assert db.get(ImageModel, linked).sha256 == first.blob_sha256
+        linked = db.execute(
+            select(ImageModel.sha256)
+            .join(FigureGallery, FigureGallery.image_id == ImageModel.id)
+            .order_by(FigureGallery.id)
+        ).scalars()
+        assert list(linked) == [first.blob_sha256, second.blob_sha256]
     engine.dispose()
 
 

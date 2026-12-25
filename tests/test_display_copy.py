@@ -456,10 +456,9 @@ def test_an_ungranted_capture_of_a_picture_with_no_mask_is_seeded(lane: dict[str
     assert db.get(DisplayOriginal, sha).state == "seeded"
 
 
-def test_the_same_url_with_new_bytes_gets_no_second_gallery_link(lane: dict[str, Any]) -> None:
-    """Existing behaviour (uq_figure_source_url), recorded: a product's URL
-    re-captured with new bytes keeps its first link, so the new image has no
-    origin of its own and its copy is no_origin for a mask."""
+def test_the_same_url_with_new_bytes_gets_its_own_gallery_link(lane: dict[str, Any]) -> None:
+    """A product's URL re-captured with new bytes is a new image with its own
+    link (uq_figure_source_url_image), so its copy may carry a mask."""
     db = lane["db"]
     url = STORE.format(n=13)
     a, ka = lane["raw"].put(_photo(13))
@@ -468,9 +467,9 @@ def test_the_same_url_with_new_bytes_gets_no_second_gallery_link(lane: dict[str,
     b, kb = lane["raw"].put(_photo(14))
     _queue(db, b, kb, depictions=[(_pid(14), _pid(115), url, "amiami")], seen=T0 - dt.timedelta(1))
     assert _seed_all(lane)[0] == dc.EXIT_DONE
-    assert db.scalar(select(func.count()).select_from(FigureGallery)) == 1
+    assert db.scalar(select(func.count()).select_from(FigureGallery)) == 2
     copy_b = db.get(DisplayOriginal, b).copy_sha256
-    assert mask_refusal(db, copy_b, GRANTS, frozenset()) == "no_origin"
+    assert mask_refusal(db, copy_b, GRANTS, frozenset()) is None
 
 
 # --------------------------------------------------------------------------

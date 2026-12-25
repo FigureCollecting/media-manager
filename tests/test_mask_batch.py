@@ -2893,10 +2893,10 @@ def test_the_seed_keeps_its_own_work_and_its_sql_is_the_databases(
     assert record["status"] == "ok"
     (timings,) = made
     assert timings.seconds == {
-        # 35 statements (the lookup, the seed's 22, the lane's 12), three
+        # 39 statements (the lookup, the seed's 26, the lane's 12), three
         # commits (the seed's read's and rows', the mask row's) and two
         # checkouts (the lookup's, the lane's)
-        "db": 35 * 0.0625 + 3 * 0.5 + 2 * 0.03125,
+        "db": 39 * 0.0625 + 3 * 0.5 + 2 * 0.03125,
         "fetch": 1.0,
         "upload": 0.75,
         # its clean copy's encode, and its write transaction's checkout
@@ -3096,11 +3096,11 @@ def test_the_batch_row_read_again_after_a_rollback_is_a_database_second(
     assert [r["status"] for r in records] == ["interrupted", "ok"]
     assert [round(sum(t.seconds.values()), 3) for t in made] == [r["seconds"] for r in records]
     # the read again is the database's, with the checkout of the transaction
-    # it opens: 36 statements (the batch row, the lookup, the seed's 22, the
+    # it opens: 40 statements (the batch row, the lookup, the seed's 26, the
     # lane's 12), three commits (the seed's read's and rows', the mask row's)
     # and two checkouts (this read's, the lane's); the raw GET alone is the
     # fetch, and the seed keeps only its write transaction's checkout
-    assert made[1].seconds["db"] == 36 * 0.0625 + 3 * 0.5 + 2 * 0.03125
+    assert made[1].seconds["db"] == 40 * 0.0625 + 3 * 0.5 + 2 * 0.03125
     assert made[1].seconds["fetch"] == 1.0
     assert made[1].seconds["seed"] == 0.03125
 
@@ -3138,12 +3138,12 @@ def test_the_lookup_after_a_copy_settled_by_another_original_is_a_database_secon
         ("already", "ok"),
     ]
     assert [round(sum(t.seconds.values()), 3) for t in made] == [r["seconds"] for r in records]
-    # the database holds 18 statements (the lookup, the seed's 15, the lane's
+    # the database holds 22 statements (the lookup, the seed's 19, the lane's
     # candidate query, the late lookup) and the seed's two commits (its
     # read's, its rows'); the seed keeps none; the original's PUT is the
     # upload (its picture needs no clean copy)
     assert made[1].seconds == {
-        "db": 18 * 0.0625 + 2 * 0.5,
+        "db": 22 * 0.0625 + 2 * 0.5,
         "fetch": 1.0,
         "upload": 0.25,
         "seed": 0.0,

@@ -60,7 +60,7 @@ too).
 HELD, NOT SEEDED: depictions whose seed would turn the pooled mask verdict
 of a picture whose clean copy serves a published mask into a refusal
 (``not_granted``, ``unknown_origin``, ``user_photo``, ``store_revoked``, or
-``no_origin`` when the product already links the URL to another image).
+``no_origin`` when the product's link to the URL was removed).
 Mask eligibility is POOLED over every capture of a picture
 (app.publication), so seeding it would take that mask offline at the origin
 while the spine still advertises it. Such an original is ``held``
@@ -101,7 +101,6 @@ from sqlalchemy.orm import Session
 from ..models import (
     DisplayDepiction,
     DisplayOriginal,
-    FigureGallery,
     ImageMask,
     PublicObject,
     PublicObjectImage,
@@ -115,7 +114,7 @@ from .grounding import AlphaGrounding
 from .image_limits import ImageLimitError, check_image
 from .mask import plain_appearance
 from .mask_policy import MASKABLE, ImageOrigin, StoreGrants, classify_origin, mask_eligibility
-from .mask_seed import _copies_showing, picture_keys, seed_with_retry
+from .mask_seed import _copies_showing, link_state, picture_keys, seed_with_retry
 from .raw_source import (
     KNOWN_CODECS,
     bucket_error_code,
@@ -286,21 +285,16 @@ def _seeded_origins(
     db: Session, origin_sha256: str, depictions: Sequence[DisplayDepiction]
 ) -> list[ImageOrigin]:
     """The live origins the image will have once ``depictions`` are seeded:
-    its live gallery links now, plus each depiction's URL unless the product
-    already links that URL (uq_figure_source_url: the seed then writes NO
-    link for this image) -- and, with none at all, the originless stand-in
+    its live gallery links now, plus each depiction the seed will write a
+    link for (app.workers.mask_seed.link_state) -- and, with none at all (the
+    product's URL was removed), the originless stand-in
     app.publication.judged_origins pools it as (``no_origin``)."""
     image_id = db.execute(
         select(ImageModel.id).where(ImageModel.sha256 == origin_sha256)
     ).scalar_one_or_none()
     origins = gallery_origins(db, image_id) if image_id is not None else []
     for d in depictions:
-        taken = db.execute(
-            select(FigureGallery.id).where(
-                FigureGallery.figure_id == d.product_id, FigureGallery.source_url == d.origin_url
-            )
-        ).first()
-        if taken is None:
+        if link_state(db, image_id, d.product_id, d.origin_url)[0] == "free":
             origins.append(
                 ImageOrigin(url=d.origin_url, source=d.source_site, source_class=d.source_class)
             )

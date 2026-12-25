@@ -106,15 +106,12 @@ def test_a_revoked_stores_capture_of_a_masked_picture_is_held(lane: dict[str, An
     assert v["state"] == "held", f"guard did not hold; mask now {v}"
 
 
-def test_a_recapture_at_a_url_the_product_already_links_is_held(
+def test_a_recapture_at_a_url_the_product_already_links_keeps_the_mask(
     lane: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store re-serves the SAME picture at the SAME URL with new bytes
-    (metadata, re-encode to the same pixels). The product already links that
-    URL to the first image (uq_figure_source_url), so the seed writes NO
-    gallery link for the new image: judged_origins pools it as an originless
-    capture -> ``no_origin`` -> the published mask goes offline. The guard
-    only classifies the URL (granted), so it does not hold."""
+    (metadata, re-encode to the same pixels). The new image gets its own link
+    beside the first one's, so the pool stays eligible and the lane seeds it."""
     monkeypatch.setattr("app.workers.mask_policy.configured_store_grants", lambda: GRANTS)
     db = lane["db"]
     url = STORE.format(n=43)
@@ -122,9 +119,9 @@ def test_a_recapture_at_a_url_the_product_already_links_is_held(
     sha, key = lane["raw"].put(_resaved(_photo(43)))
     _queue(db, sha, key, depictions=[(_pid(43), _pid(945), url, "amiami")])
     assert _seed_all(lane)[0] == dc.EXIT_DONE
-    assert len(db.execute(select(FigureGallery)).scalars().all()) == 1  # no second link
+    assert len(db.execute(select(FigureGallery)).scalars().all()) == 2  # one an image
     v = _verdict(lane, sha, clean, mask_sha)
-    assert v["state"] == "held" or v["mask_servable"], f"mask went offline: {v}"
+    assert (v["state"], v["mask_servable"]) == ("seeded", True), f"mask went offline: {v}"
 
 
 def test_a_held_capture_leaves_the_mask_servable(lane: dict[str, Any]) -> None:

@@ -252,9 +252,11 @@ class FigureGallery(Base):
     deleted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
+        #: Per IMAGE (migration 0013): a URL served again with new bytes is a new
+        #: image, and keeps its own origin (app.workers.mask_seed.link_state).
         #: Also the index the gallery's figure_id reads take (MEDIADB, migration 0010:
         #: an index on figure_id alone was its prefix, written on every link for nothing).
-        UniqueConstraint("figure_id", "source_url", name="uq_figure_source_url"),
+        UniqueConstraint("figure_id", "source_url", "image_id", name="uq_figure_source_url_image"),
         #: An image's origins are read by image_id for every copy judged
         #: (app.publication.gallery_origins; migration 0009).
         Index("ix_figure_galleries_image_id", "image_id"),

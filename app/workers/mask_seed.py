@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import hashlib
 import io
-from collections.abc import Callable, Sequence
-from typing import NamedTuple
+from collections.abc import Callable, Iterable, Sequence
+from typing import Literal, NamedTuple
 
 import numpy as np
 from PIL import Image, ImageOps
-from sqlalchemy import CompoundSelect, Select, or_, select, union_all
+from sqlalchemy import ColumnElement, CompoundSelect, Select, or_, select, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
@@ -506,28 +506,102 @@ def seed_clean_image(
         )
 
     for origin in origins:
-        url = origin.url or ""
-        linked = db.execute(
-            select(FigureGallery).where(
-                FigureGallery.figure_id == figure_id, FigureGallery.source_url == url
-            )
-        ).scalar_one_or_none()
-        if linked is None:
+        record_origin(db, image.id, figure_id, origin)
+    db.commit()
+    return obj
+
+
+def lock_images(db: Session, image_ids: Iterable[int], *, removing: bool = False) -> None:
+    """Hold the images until the commit, for whoever is about to read their
+    gallery links and then write (``removing=False``) or remove some.
+    A link another transaction has not committed cannot be locked or seen:
+    the image can. So a removal waits for every writer of its links, and a
+    writer for a removal, and each reads the links in a statement after this
+    one, as the other left them. Writers do not wait for each other, nor for
+    a seeder's update of the image (FOR KEY SHARE)."""
+    query = select(ImageModel.id).where(ImageModel.id.in_(image_ids)).order_by(ImageModel.id)
+    if removing:
+        query = query.with_for_update()
+    else:
+        query = query.with_for_update(read=True, key_share=True)
+    db.execute(query).all()
+
+
+#: What an image's gallery link for one product and URL is: ``own`` (it has
+#: one), ``free`` (one may be written) or ``removed`` (none is written).
+LinkState = Literal["own", "free", "removed"]
+
+
+def link_state(
+    db: Session, image_id: int | None, figure_id: str, url: str, *, lock: bool = False
+) -> tuple[LinkState, FigureGallery | None]:
+    """The link of image ``image_id`` (None: not recorded yet) for this
+    product and URL. One per IMAGE (uq_figure_source_url_image): a URL served
+    again with new bytes is a new image with an origin of its own.
+
+    ``removed``, so no link is written, when a link would undo a removal:
+    any image's link for the product and URL was soft-deleted (new bytes do
+    not bring the URL back), or the image has links and ALL of them were (its
+    picture is refused for that; the same bytes at another address would lift
+    it).
+
+    ``lock``: for a caller about to write. The image (``lock_images``) and
+    the links read, which can be other images', are locked until its commit
+    and read as they stand now, so a removal is seen or waits; two seeders
+    do not wait for each other."""
+    if lock and image_id is not None:
+        lock_images(db, [image_id])
+
+    def links(*where: ColumnElement[bool]) -> Sequence[FigureGallery]:
+        query = select(FigureGallery).where(*where).order_by(FigureGallery.id)
+        if lock:
+            query = query.with_for_update(read=True).execution_options(populate_existing=True)
+        return db.execute(query).scalars().all()
+
+    at_url = links(FigureGallery.figure_id == figure_id, FigureGallery.source_url == url)
+    own = next((link for link in at_url if link.image_id == image_id), None)
+    if own is not None:
+        return "own", own
+    if any(link.deleted_at is not None for link in at_url):
+        return "removed", None
+    held = [] if image_id is None else links(FigureGallery.image_id == image_id)
+    if held and all(link.deleted_at is not None for link in held):
+        return "removed", None
+    return "free", None
+
+
+def record_origin(db: Session, image_id: int, figure_id: str, origin: ImageOrigin) -> LinkState:
+    """Write the image's gallery link for ``origin`` unless it has one or a
+    removal forbids it; what ``link_state`` found. Flushed at once: the live
+    sessions do not autoflush, and the next origin's locked read loads the
+    image's links as the database has them.
+
+    A link the image has already is never locked FOR SHARE here: two seeders
+    that both held it so would wait for each other to set its class. Only the
+    one row whose class is missing is locked, FOR UPDATE from the start."""
+    url = origin.url or ""
+    state, own = link_state(db, image_id, figure_id, url)
+    if own is None:
+        state, own = link_state(db, image_id, figure_id, url, lock=True)
+        if state == "free":
             db.add(
                 FigureGallery(
                     figure_id=figure_id,
                     source_url=url,
-                    image_id=image.id,
+                    image_id=image_id,
                     position=0,
                     source=origin.source or "unknown",
                     source_class=origin.source_class,
                 )
             )
-        elif linked.source_class is None and origin.source_class is not None:
-            # GAL3: a class beats none and is never replaced (the spine's merge rule).
-            linked.source_class = origin.source_class
-    db.commit()
-    return obj
+            db.flush()
+    if own is not None and own.source_class is None and origin.source_class is not None:
+        # GAL3: a class beats none and is never replaced (the spine's merge rule).
+        db.refresh(own, with_for_update=True)
+        if own.source_class is None:
+            own.source_class = origin.source_class
+            db.flush()
+    return state
 
 
 #: Seeds of one original tried in all when a concurrent first seed of the

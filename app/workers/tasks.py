@@ -23,7 +23,7 @@ from .derivatives import compute_dominant_color, compute_thumbhash
 from .grounding import compute_bottom_margin_frac, compute_contact_band
 from .mask_job import reevaluate_masks, restore_store, revoke_store, run_mask_batch
 from .mask_policy import require_store_grants
-from .mask_seed import link_capture, pixel_digest
+from .mask_seed import link_capture, link_state, pixel_digest
 from .watermark import apply_watermark, strip_exif
 from .withdrawal_limit import WithdrawalLimit
 
@@ -352,6 +352,17 @@ def ingest_gallery_images(*, figure_id: str, images: list[dict[str, Any]]) -> No
                 logger.warning("gallery_url_blocked", extra={"url": url, "figure_id": figure_id})
                 continue
 
+            # This route keeps ONE link per URL, a removed one included; the
+            # table's key is per image (uq_figure_source_url_image), so it
+            # would take a second one.
+            if db.execute(
+                select(FigureGallery.id).where(
+                    FigureGallery.figure_id == figure_id, FigureGallery.source_url == url
+                )
+            ).first():
+                logger.info("gallery_url_already_linked", extra={"figure_id": figure_id})
+                continue
+
             # Download image
             try:
                 resp = httpx.get(url, timeout=30)
@@ -441,6 +452,11 @@ def ingest_gallery_images(*, figure_id: str, images: list[dict[str, Any]]) -> No
             # is linked behind every clean copy of its picture, whichever
             # came first (MASK-1: its masks are judged over all of them).
             link_capture(db, image, digest)
+
+            # The same bytes at a new address do not undo a removal.
+            if link_state(db, image.id, figure_id, url, lock=True)[0] != "free":
+                logger.info("gallery_link_removed_before", extra={"figure_id": figure_id})
+                continue
 
             # Create FigureGallery record
             gallery_entry = FigureGallery(
