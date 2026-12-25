@@ -113,6 +113,13 @@ def test_seeding_twice_writes_one_link_and_a_class_beats_none(lane: dict[str, An
     assert _links(db, _photo(2)) == [(_pid(2), url, "mfc", "manufacturer_press")]
 
 
+def test_one_seed_given_an_origin_twice_writes_one_link(lane: dict[str, Any]) -> None:
+    """The second look finds the link the first one wrote in this session."""
+    db, origin = lane["db"], ImageOrigin(url=STORE.format(n=29), source="amiami")
+    seed_clean_image(db, lane["media"], _photo(29), origins=[origin, origin], figure_id=_pid(29))
+    assert _links(db, _photo(29)) == [(_pid(29), STORE.format(n=29), "amiami", None)]
+
+
 @pytest.mark.parametrize("known", [True, False], ids=["link known", "link new"])
 def test_a_class_outlives_the_next_origin_of_the_same_seed(
     lane: dict[str, Any], known: bool
