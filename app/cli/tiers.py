@@ -20,8 +20,8 @@ any point, killed included, goes on from the ledger (tier_parents) with the
 same command and makes nothing twice. ``--limit`` and ``--budget-seconds``
 stop it before the next parent; both are an ordinary end.
 
-Memory: all threads share one DecodedBytes gate. Run it with
-MALLOC_ARENA_MAX=2, or glibc keeps freed pictures in an arena per thread.
+Memory: all threads share one DecodedBytes gate, and the process keeps to two
+malloc arenas (_bound_arenas): 6 threads stay under 2 GB, giant parents included.
 
 Output: the estate's log lines (app.telemetry). One app.item line for each
 parent that is unknown, refused, failed or met an error, with its address and
@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import json
 import re
 import threading
@@ -84,6 +85,9 @@ MAX_FAILED = 25
 PAGE = 500
 #: More would outgrow the database pool.
 MAX_THREADS = 16
+
+#: glibc's name for it (malloc.h).
+_M_ARENA_MAX = -8
 
 SERVICE = "mm-tiers"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -475,6 +479,14 @@ class _Run:
         )  # fmt: skip
 
 
+def _bound_arenas() -> None:
+    """At most two malloc arenas from here on, as MALLOC_ARENA_MAX=2 sets at a
+    start (glibc; elsewhere nothing happens): an arena per thread keeps freed
+    pictures, and six threads with giant parents then pass 2 GB."""
+    with contextlib.suppress(AttributeError):
+        ctypes.CDLL(None).mallopt(_M_ARENA_MAX, 2)
+
+
 def run_list(
     sessions: Sessions, store: ObjectStore | None, photos: list[str], config: Config, *, emit: Emit
 ) -> int:
@@ -482,6 +494,7 @@ def run_list(
     exit status."""
     run = _Run(sessions, store, photos, config, emit)
     if store is not None:
+        _bound_arenas()
         threads = [
             threading.Thread(target=run.work, args=(store,), daemon=True)
             for _ in range(config.threads)

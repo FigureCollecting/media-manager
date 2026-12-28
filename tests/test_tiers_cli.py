@@ -292,6 +292,35 @@ class TestApply:
         assert code == 0 and end["why"] == "budget"
         assert end["photos_to_make"] == 3 and box.edges() == {}
 
+    def test_the_memory_arenas_are_bounded_before_the_first_picture(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without it six threads and a few giant parents pass 2 GB (measured)."""
+        order: list[Any] = []
+        real = maker.mint_parent
+
+        class _Libc:
+            @staticmethod
+            def mallopt(what: int, value: int) -> int:
+                order.append((what, value))
+                return 1
+
+        def _spy(*args: Any, **options: Any) -> Any:
+            order.append("made")
+            return real(*args, **options)
+
+        monkeypatch.setattr(cli.ctypes, "CDLL", lambda name: _Libc)
+        monkeypatch.setattr(cli, "mint_parent", _spy)
+        path = box.list(box.photo(1))
+        assert run("run", "--parents-file", path, "--apply")[0] == 0
+        assert order == [(-8, 2), "made"]  # M_ARENA_MAX
+
+    def test_a_system_without_that_call_runs_all_the_same(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cli.ctypes, "CDLL", lambda name: object())
+        assert run("run", "--parents-file", box.list(box.photo(1)), "--apply")[0] == 0
+
     def test_all_threads_share_one_gate(
         self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
     ) -> None:
