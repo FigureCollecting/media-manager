@@ -340,8 +340,8 @@ class TestApply:
         box.mask(photo, 1)
         open_at.clear()
         monkeypatch.setattr(cli, "_sessions", _spied)
-        code, _lines = run("run", "--parents-file", path, "--apply", "--with-masks")
-        assert code == 0
+        args = ("--parents-file", path, "--apply", "--with-masks", "--threads", "1")
+        assert run("run", *args)[0] == 0
         assert open_at == [("get", False), *[("put", False)] * 3] * 2
 
     def test_a_list_longer_than_a_page_is_done_whole(
@@ -551,6 +551,32 @@ class TestFaults:
         code, lines = run("run", "--parents-file", box.list(*photos), "--apply", "--threads", "1")
         assert code == cli.EXIT_BREAKER == 1
         assert _end(lines)["failed"] == 3 and _end(lines)["why"] == "failures"
+
+    def test_a_published_mask_with_no_registered_object_is_listed_as_unknown(
+        self, box: Box, run: Run
+    ) -> None:
+        photo = box.photo(1)
+        with box.db() as db:
+            db.add(
+                ImageMask(
+                    source_sha256=photo, pipeline_version="v1", status="ok", mask_sha256="7" * 64
+                )
+            )
+            db.commit()
+        code, lines = run("run", "--parents-file", box.list(photo), "--with-masks")
+        assert code == 0 and _end(lines)["unknown"] == 1
+        assert _items(lines) == {("unknown", "mask", "7" * 64, "not_a_registered_mask")}
+
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_a_thread_that_dies_is_no_ordinary_end(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _dies(*args: Any) -> None:
+            raise RuntimeError
+
+        monkeypatch.setattr(cli._Run, "make", _dies)
+        code, lines = run("run", "--parents-file", box.list(box.photo(1)), "--apply")
+        assert code == 1 and _end(lines)["why"] == "program:RuntimeError"
 
 
 class TestArguments:

@@ -166,19 +166,21 @@ def ledger_numbers(db: Session) -> Numbers:
             numbers.refused[reason or ""] += count
         else:
             numbers.failed += count
-    name = case(*((PublicTier.long_edge_px <= n, n) for n in LADDER))
-    for kind, edge, count, total, largest in db.execute(
+    name = case(*((PublicTier.long_edge_px <= n, n) for n in LADDER)).label("name")
+    for size in db.execute(
         select(
             PublicTier.parent_kind,
             name,
-            func.count(),
-            func.sum(PublicTier.bytes),
-            func.max(PublicTier.bytes),
+            func.count().label("stored"),
+            func.sum(PublicTier.bytes).label("total"),
+            func.max(PublicTier.bytes).label("largest"),
         )
         .where(PublicTier.pipeline_version == TIER_PIPELINE_VERSION)
         .group_by(PublicTier.parent_kind, name)
     ):
-        numbers.sizes.add(_KINDS[kind], edge, count, int(total), largest)
+        numbers.sizes.add(
+            _KINDS[size.parent_kind], size.name, size.stored, int(size.total), size.largest
+        )
     return numbers
 
 
@@ -232,13 +234,13 @@ def _page(db: Session, photos: Sequence[str], seen: set[str], config: Config) ->
         kinds[sha] = kind
     masks: dict[str, list[tuple[str, str | None]]] = {}
     if config.with_masks:
-        for source, mask, kind in db.execute(
+        for source, mask, mask_kind in db.execute(
             select(ImageMask.source_sha256, ImageMask.mask_sha256, PublicObject.kind)
             .outerjoin(PublicObject, PublicObject.sha256 == ImageMask.mask_sha256)
             .where(ImageMask.source_sha256.in_(photos), ImageMask.status == "ok")
             .order_by(ImageMask.id)
         ):
-            masks.setdefault(source, []).append((mask or "", kind))
+            masks.setdefault(source, []).append((mask or "", mask_kind))
     page = Page([], [], [], [], [])
     parents: dict[str, Parent] = {}
     for sha in photos:
@@ -247,8 +249,8 @@ def _page(db: Session, photos: Sequence[str], seen: set[str], config: Config) ->
             page.unknown.append((photo, "not_a_registered_photo"))
             continue
         parents[sha] = photo
-        for mask, kind in masks.get(sha, []):
-            if kind != "mask":
+        for mask, mask_kind in masks.get(sha, []):
+            if mask_kind != "mask":
                 page.unknown.append((Parent(mask, "mask"), "not_a_registered_mask"))
             elif mask not in seen:
                 parents.setdefault(mask, Parent(mask, "mask"))
