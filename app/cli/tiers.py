@@ -249,8 +249,8 @@ def _page(db: Session, photos: Sequence[str], seen: set[str], config: Config) ->
             page.unknown.append((photo, "not_a_registered_photo"))
             continue
         parents[sha] = photo
-        for mask, mask_kind in masks.get(sha, []):
-            if mask_kind != "mask":
+        for mask, registered_as in masks.get(sha, []):
+            if registered_as != "mask":
                 page.unknown.append((Parent(mask, "mask"), "not_a_registered_mask"))
             elif mask not in seen:
                 parents.setdefault(mask, Parent(mask, "mask"))

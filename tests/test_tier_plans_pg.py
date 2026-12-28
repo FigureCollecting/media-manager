@@ -31,9 +31,10 @@ from typing import Any
 
 import numpy as np
 import pytest
+from app.cli import tiers as size_command
 from app.models import ImageMask, PublicObject, PublicTier, TierParent
 from app.object_store import LocalObjectStore
-from app.publication import tier_servable
+from app.publication import size_servable, tier_servable
 from app.workers import tiers
 from app.workers.mask import MASK_PIPELINE_VERSION, encode_mask_png
 from app.workers.mask_seed import register_public_object
@@ -46,7 +47,7 @@ from app.workers.tiers import (
     tier_key,
 )
 from PIL import Image
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -194,6 +195,49 @@ def test_a_miss_reads_one_index_and_nothing_else(pg: sessionmaker[Session]) -> N
     found: list[Any] = []
     assert _unprobed(pg, lambda db: found.append(tier_servable(db, "0" * 64)), used) == []
     assert found == [None] and used == {"public_tiers.ix_public_tiers_sha256"}
+
+
+@pytest.mark.plan_guard
+@pytest.mark.parametrize("kind", ["copy", "mask"])
+def test_a_size_under_its_parents_address_reads_both_rows_by_primary_key(
+    pg: sessionmaker[Session], kind: str
+) -> None:
+    """``/d/<parent>/512``: the parent and its size, each by primary key, then
+    the parent's judgment by probes, as at the parent's own address."""
+    parent = _sha(f"{kind}:3")
+    with pg() as db:  # the fill's objects are 1 x 1; this one has all five sizes
+        db.execute(update(PublicObject).where(PublicObject.sha256 == parent).values(width=3000))
+        db.commit()
+    used: set[str] = set()
+    found: list[Any] = []
+
+    def run(db: Session) -> None:
+        row = size_servable(db, parent, 512, {}, configured=())
+        found.append(None if row is None else (row.parent_sha256, row.long_edge_px))
+
+    assert _unprobed(pg, run, used) == []
+    assert found == [(parent, 512) if kind == "copy" else None]  # no grant for the fill's masks
+    assert {"public_objects.public_objects_pkey", "public_tiers.public_tiers_pkey"} <= used
+    assert "public_tiers.ix_public_tiers_sha256" not in used
+
+
+@pytest.mark.plan_guard
+def test_a_page_of_the_size_commands_list_is_read_by_probes(pg: sessionmaker[Session]) -> None:
+    used: set[str] = set()
+    photos = [_sha(f"copy:{n}") for n in range(1, size_command.PAGE)] + ["0" * 64]
+    pages: list[size_command.Page] = []
+
+    def run(db: Session) -> None:
+        config = size_command.Config(with_masks=True)
+        pages.append(size_command._page(db, photos, set(), config))
+
+    assert _unprobed(pg, run, used) == []
+    (page,) = pages
+    masks = sum(1 for n in range(1, size_command.PAGE) if 1 <= n % 20 <= 16)
+    listed = [*page.done, *page.to_make, *(p for p, _reason in page.refused)]
+    assert len(listed) == size_command.PAGE - 1 + masks
+    assert len(page.sizes) == 5 * len(page.done) > 0
+    assert [p.sha256 for p, _reason in page.unknown] == ["0" * 64]
 
 
 @pytest.mark.plan_guard

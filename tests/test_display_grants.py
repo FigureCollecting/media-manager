@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from app.models import DisplayDepiction, DisplayOriginal, FigureGallery
 from app.object_store import LocalObjectStore
@@ -60,6 +61,12 @@ GRANT SELECT, UPDATE ON display_originals TO media_display;
 GRANT SELECT, UPDATE ON display_depictions TO media_display;
 GRANT SELECT ON image_masks, mask_store_revocations TO media_display;
 GRANT USAGE ON SEQUENCE images_id_seq, image_versions_id_seq, figure_galleries_id_seq TO media_display;
+"""
+
+#: media_display's additions for the sizes (IMGREND, app.cli.tiers), exactly.
+TIER_GRANTS = """
+GRANT SELECT, INSERT ON public_tiers TO media_display;
+GRANT SELECT, INSERT, UPDATE ON tier_parents TO media_display;
 """
 
 T0 = dt.datetime(2026, 10, 31, 12, 0, tzinfo=dt.UTC)
@@ -175,6 +182,112 @@ def test_sync_then_seed_then_sync_each_under_its_own_role(
     finally:
         report.dispose()
         display.dispose()
+
+
+def test_the_size_command_runs_under_the_seeders_role_and_exactly_two_more_grants(
+    roles: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """app.cli.tiers as media_display: a first run, a second that finds the
+    ledger settled, a refused photo, masks, the status; and what the two
+    grants do not open. Without them the run stops at once (exit 2)."""
+    import json
+
+    from app import db as configured_db
+    from app.cli import tiers as cli
+    from app.models import ImageMask, PublicObject, PublicTier, TierParent
+    from app.workers.mask import encode_mask_png
+    from app.workers.mask_policy import ImageOrigin
+    from app.workers.mask_seed import register_public_object, seed_clean_image
+
+    media = LocalObjectStore(tmp_path / "media")
+    owner = create_engine(roles["owner"])
+    photos = []
+    with Session(owner, expire_on_commit=False) as db:
+        for n in range(3):
+            clean = seed_clean_image(
+                db,
+                media,
+                _png(n),  # 40 x 60: one size, its own
+                origins=[ImageOrigin(url=f"https://img.amiami.com/{n}.png", source="amiami")],
+                figure_id=str(uuid.UUID(int=500 + n)),
+            )
+            photos.append(clean.sha256)
+        clean.width = 41  # the last one's row and pixels disagree: refused
+        alpha = np.zeros((60, 40), dtype=np.uint8)
+        alpha[5:50, 8:30] = 255
+        mask = encode_mask_png(alpha)
+        mask_sha = hashlib.sha256(mask).hexdigest()
+        key = f"derived/{mask_sha[:2]}/{mask_sha}.png"
+        media.put(key, mask, "image/png")
+        register_public_object(
+            db,
+            sha256=mask_sha,
+            kind="mask",
+            mime="image/png",
+            size=len(mask),
+            width=40,
+            height=60,
+            storage_key=key,
+        )
+        db.add(
+            ImageMask(source_sha256=photos[0], pipeline_version="v", status="ok",
+                      mask_sha256=mask_sha, mask_storage_key=key)
+        )  # fmt: skip
+        db.commit()
+    listed = tmp_path / "photos"
+    listed.write_text("".join(f"{sha}\n" for sha in photos))
+    display = create_engine(roles["display"], pool_size=4)
+    monkeypatch.setattr(
+        configured_db, "SessionLocal", sessionmaker(bind=display, expire_on_commit=False)
+    )
+
+    def run(*args: str) -> tuple[int, dict[str, Any]]:
+        capsys.readouterr()
+        code = cli.main([*args])
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
+        return code, next(x for x in lines if x["event"] == "job.end")
+
+    args = ["run", "--parents-file", str(listed), "--with-masks", "--threads", "2"]
+    apply = [*args, "--apply", "--media-dir", str(tmp_path / "media")]
+    try:
+        code, end = run(*apply)
+        assert (code, end["why"]) == (cli.EXIT_CONFIG, "configuration")  # no grant yet
+        for statement in filter(str.strip, TIER_GRANTS.split(";")):
+            with owner.connect() as conn:
+                conn.execute(text(statement))
+                conn.commit()
+        code, end = run(*args)
+        assert (code, end["photos_to_make"], end["masks_to_make"]) == (0, 3, 1)
+        for made in (2, 0):
+            code, end = run(*apply)
+            assert (code, end["errors"], end["photos_made"], end["photos_done"]) == (0, 0, made, 2)
+            assert json.loads(end["refused_reasons"]) == {"parent_size_mismatch": 1}
+        code, status = run("status")
+        same = ("photos_done", "masks_done", "refused_reasons", "photo_sizes", "mask_sizes")
+        assert code == 0 and {k: status[k] for k in same} == {k: end[k] for k in same}
+        with Session(owner) as db:
+            assert {t.parent_sha256 for t in db.execute(select(PublicTier)).scalars()} == {
+                *photos[:2],
+                mask_sha,
+            }
+            assert db.get(TierParent, (photos[2], "mm-tier-v1")).state == "refused"  # type: ignore[union-attr]
+            assert db.get(PublicObject, photos[2]) is not None
+        with display.connect() as conn:
+            for statement in (
+                "UPDATE public_tiers SET bytes = 1",
+                "DELETE FROM public_tiers",
+                "DELETE FROM tier_parents",
+                "TRUNCATE tier_parents",
+            ):
+                with pytest.raises(ProgrammingError, match="permission denied"):
+                    conn.execute(text(statement))
+                conn.rollback()
+    finally:
+        display.dispose()
+        owner.dispose()
 
 
 def test_the_held_guard_runs_under_the_seeders_role(roles: dict[str, str], tmp_path: Path) -> None:
