@@ -255,6 +255,9 @@ def test_the_size_command_runs_under_the_seeders_role_and_exactly_two_more_grant
     try:
         code, end = run(*apply)
         assert (code, end["why"]) == (cli.EXIT_CONFIG, "configuration")  # no grant yet
+        code, end = run("status")
+        assert (code, end["reason"]) == (cli.EXIT_CONFIG, "InsufficientPrivilege")
+        assert end["why"] == "a right or a table is missing" and "err" not in end
         for statement in filter(str.strip, TIER_GRANTS.split(";")):
             with owner.connect() as conn:
                 conn.execute(text(statement))

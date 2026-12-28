@@ -234,7 +234,8 @@ def test_a_page_of_the_size_commands_list_is_read_by_probes(pg: sessionmaker[Ses
     assert _unprobed(pg, run, used) == []
     (page,) = pages
     masks = sum(1 for n in range(1, size_command.PAGE) if 1 <= n % 20 <= 16)
-    listed = [*page.done, *page.to_make, *(p for p, _reason in page.refused)]
+    listed = [*page.done, *page.to_make, *page.failed_before, *page.withheld]
+    listed += [p for p, _reason in page.refused]
     assert len(listed) == size_command.PAGE - 1 + masks
     assert len(page.sizes) == 5 * len(page.done) > 0
     assert [p.sha256 for p, _reason in page.unknown] == ["0" * 64]

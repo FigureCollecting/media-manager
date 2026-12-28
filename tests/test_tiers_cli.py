@@ -4,6 +4,7 @@ file and a directory of objects, synthetic pictures only."""
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import io
 import json
@@ -19,16 +20,18 @@ from typing import Any
 import numpy as np
 import pytest
 from app.cli import tiers as cli
-from app.models import Base, ImageMask, PublicObject, PublicTier, TierParent
+from app.models import Base, ImageMask, ImageVersion, PublicObject, PublicTier, TierParent
+from app.models import Image as ImageModel
 from app.object_store import LocalObjectStore
 from app.workers import tiers as maker
 from app.workers.mask import encode_mask_png
 from app.workers.mask_policy import ImageOrigin
 from app.workers.mask_seed import register_public_object, seed_clean_image
 from app.workers.tiers import mint_parent, tier_key
+from botocore.exceptions import ClientError
 from PIL import Image
 from sqlalchemy import create_engine, select
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import DBAPIError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
 
@@ -329,7 +332,7 @@ class TestApply:
         real = maker.mint_parent
 
         def _spy(*args: Any, **options: Any) -> Any:
-            gates.add(id(options["gate"]))
+            gates.add(id(options["gate"].shared))
             threads.add(threading.get_ident())
             together.wait()
             return real(*args, **options)
@@ -339,10 +342,11 @@ class TestApply:
         assert run("run", "--parents-file", path, "--apply", "--threads", "3")[0] == 0
         assert len(gates) == 1 and len(threads) == 3 and len(box.edges()) == 3
 
-    def test_no_transaction_is_open_while_the_store_is_read_or_written(
+    def test_no_transaction_is_open_while_the_store_is_used_or_a_picture_decoded(
         self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """docs/SCHEMA-REVIEW.md rule 13: no bucket I/O inside a transaction."""
+        """docs/SCHEMA-REVIEW.md rule 13: no bucket I/O inside a transaction;
+        nor the wait for the gate and the decoding, which may take as long."""
         sessions: list[Session] = []
         real = cli._sessions
 
@@ -364,6 +368,18 @@ class TestApply:
                 return _call(self, *args)
 
             monkeypatch.setattr(LocalObjectStore, verb, _io)
+        decode, hold = maker._decode, maker.DecodedBytes.hold
+
+        def _decode(image: Any) -> None:
+            open_at.append(("decode", any(db.in_transaction() for db in sessions)))
+            decode(image)
+
+        def _hold(self: Any, size: int) -> Any:
+            open_at.append(("wait", any(db.in_transaction() for db in sessions)))
+            return hold(self, size)
+
+        monkeypatch.setattr(maker, "_decode", _decode)
+        monkeypatch.setattr(maker.DecodedBytes, "hold", _hold)
         photo = box.photo(1)
         path = box.list(photo)
         box.mask(photo, 1)
@@ -371,7 +387,76 @@ class TestApply:
         monkeypatch.setattr(cli, "_sessions", _spied)
         args = ("--parents-file", path, "--apply", "--with-masks", "--threads", "1")
         assert run("run", *args)[0] == 0
-        assert open_at == [("get", False), *[("put", False)] * 3] * 2
+        steps = ("get", "wait", "decode", "put", "put", "put")
+        assert open_at == [(step, False) for step in steps] * 2  # the photo, then its mask
+
+    def test_a_mask_shared_by_photos_of_two_pages_is_made_and_counted_once(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cli, "PAGE", 1)
+        a, b = box.photo(1, 200, 150), box.photo(2, 200, 150)
+        assert box.mask(a, 1) == box.mask(b, 1)
+        for apply in ([], ["--apply"], ["--apply"]):
+            end = _end(run("run", "--parents-file", box.list(a, b), "--with-masks", *apply)[1])
+            assert end["masks_to_make"] + end["masks_done"] == 1
+        assert json.loads(end["mask_sizes"])["256"]["count"] == 1
+
+    def test_a_first_phase_counts_only_its_own_sizes(self, box: Box, run: Run) -> None:
+        path = box.list(box.photo(1, 1100, 700))
+        run("run", "--parents-file", path, "--apply")
+        end = _end(run("run", "--parents-file", path, "--max-edge", "512")[1])
+        assert list(json.loads(end["photo_sizes"])) == ["128", "256", "512"]
+        assert end["photos_done"] == 1
+
+    def test_the_masks_of_two_mask_versions_are_made_and_an_unlisted_photos_is_not(
+        self, box: Box, run: Run
+    ) -> None:
+        a, b = box.photo(1, 200, 150), box.photo(2, 200, 150)
+        box.mask(b, 2)
+        first, second = box.mask(a, 3, version="v1"), box.mask(a, 4, version="v2")
+        run("run", "--parents-file", box.list(a), "--with-masks", "--apply")
+        assert set(box.edges()) == {a, first, second}
+
+    @pytest.mark.parametrize("row", [ImageModel, ImageVersion])
+    def test_a_photo_that_was_taken_down_gets_no_sizes_nor_do_its_masks(
+        self, box: Box, run: Run, row: type
+    ) -> None:
+        photos = [box.photo(n) for n in range(3)]
+        own, shared = box.mask(photos[0], 1), box.mask(photos[0], 2, version="v2")
+        assert box.mask(photos[2], 2) == shared  # a live photo's mask too
+        with box.db() as db:
+            copy = db.get(PublicObject, photos[0])
+            assert copy is not None
+            version = db.get(ImageVersion, copy.image_version_id)
+            assert version is not None
+            gone = version if row is ImageVersion else db.get(ImageModel, version.image_id)
+            assert gone is not None
+            gone.deleted_at = dt.datetime.now(dt.UTC)
+            db.commit()
+        path = box.list(*photos)
+        for apply in ([], ["--apply"], ["--apply"]):
+            code, lines = run("run", "--parents-file", path, "--with-masks", *apply)
+            end = _end(lines)
+            assert code == 0 and end["withheld"] == 1
+            assert end["photos_to_make"] + end["photos_done"] == 2
+            assert end["masks_to_make"] + end["masks_done"] == 1
+            assert _items(lines) == {("withheld", "photo", photos[0], "not_live")}
+        assert set(box.edges()) == {*photos[1:], shared} and own not in box.ledger()
+
+    def test_a_photo_taken_down_after_its_sizes_were_made_stays_counted(
+        self, box: Box, run: Run
+    ) -> None:
+        """Its sizes are stored and cost what they cost; a new mask of it is not made."""
+        photo = box.photo(1)
+        path = box.list(photo)
+        run("run", "--parents-file", path, "--apply")
+        box.mask(photo, 1)
+        with box.db() as db:
+            for image in db.execute(select(ImageModel)).scalars():
+                image.deleted_at = dt.datetime.now(dt.UTC)
+            db.commit()
+        end = _end(run("run", "--parents-file", path, "--apply", "--with-masks")[1])
+        assert (end["photos_done"], end["masks_made"], end["withheld"]) == (1, 0, 0)
 
     def test_a_list_longer_than_a_page_is_done_whole(
         self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
@@ -464,7 +549,8 @@ class TestFaults:
             self._break(patch, box, {photos[2]}, ConnectionError("s3://bucket/key"))
             code, lines = run("run", "--parents-file", path, "--apply")
         end = _end(lines)
-        assert code == 0 and (end["errors"], end["photos_done"], end["photos_to_make"]) == (1, 5, 1)
+        assert code == 3 and end["code"] == "error" and end["why"] == "end of list"
+        assert (end["errors"], end["photos_done"], end["photos_to_make"]) == (1, 5, 1)
         assert _items(lines) == {("error", "photo", photos[2], "ConnectionError")}
         assert "s3://" not in json.dumps(lines)
         assert photos[2] not in box.ledger()
@@ -488,8 +574,120 @@ class TestFaults:
         photos = [box.photo(n) for n in range(12)]
         self._break(monkeypatch, box, set(photos[::2]), TimeoutError())
         code, lines = run("run", "--parents-file", box.list(*photos), "--apply", "--threads", "1")
-        assert code == 0 and _end(lines)["errors"] == 6
+        assert (code, _end(lines)["why"], _end(lines)["errors"]) == (3, "end of list", 6)
         assert set(box.edges()) == set(photos[1::2])
+
+    @pytest.mark.parametrize("how", ["missing in the bucket", "missing file", "other bytes"])
+    def test_broken_objects_at_the_front_do_not_keep_the_rest_from_being_made(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch, how: str
+    ) -> None:
+        photos = [box.photo(n) for n in range(9)]
+        broken = set(photos[:7])
+        if how == "missing in the bucket":
+            gone = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            self._break(monkeypatch, box, broken, gone)
+        for sha in broken if how != "missing in the bucket" else ():
+            with box.db() as db:
+                key = db.get(PublicObject, sha).storage_key  # type: ignore[union-attr]
+            if how == "missing file":
+                (box.root / "objects" / key).unlink()
+            else:
+                box.store.put(key, b"other bytes", "image/jpeg")
+        code, lines = run("run", "--parents-file", box.list(*photos), "--apply", "--threads", "1")
+        assert (code, _end(lines)["why"], _end(lines)["errors"]) == (3, "end of list", 7)
+        assert set(box.edges()) == set(photos[7:])
+
+    def test_a_missing_object_neither_adds_to_a_row_of_errors_nor_ends_it(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        photos = [box.photo(n) for n in range(8)]
+        self._break(monkeypatch, box, set(photos), TimeoutError())
+        self._break(monkeypatch, box, {photos[2]}, FileNotFoundError())
+        code, lines = run("run", "--parents-file", box.list(*photos), "--apply", "--threads", "1")
+        assert (code, _end(lines)["why"], _end(lines)["errors"]) == (3, "errors in a row", 6)
+
+    def test_photos_that_failed_before_are_made_last(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """More broken photos at the front than a run bears: the next run
+        makes the good ones first."""
+        monkeypatch.setattr(cli, "MAX_FAILED", 2)
+        monkeypatch.setattr(cli, "PAGE", 3)
+        photos = [box.photo(n) for n in range(8)]
+        real = maker.mint_photo_tiers
+
+        def _bug(parent: bytes, **options: Any) -> Any:
+            if hashlib.sha256(parent).hexdigest() in photos[:3]:
+                raise ZeroDivisionError
+            return real(parent, **options)
+
+        monkeypatch.setattr(maker, "mint_photo_tiers", _bug)
+        args = ("run", "--parents-file", box.list(*photos), "--apply", "--threads", "1")
+        code, lines = run(*args)
+        assert (code, _end(lines)["why"], box.edges()) == (1, "failures", {})
+        assert run(*args)[0] == 1
+        assert set(box.edges()) == set(photos[3:])
+
+    def test_a_limit_that_ends_with_the_list_is_the_lists_end(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--limit 2 on two photos: an error is not hidden behind the limit."""
+        photos = [box.photo(n) for n in range(2)]
+        self._break(monkeypatch, box, {photos[0]}, TimeoutError())
+        path = box.list(*photos)
+        code, lines = run("run", "--parents-file", path, "--apply", "--limit", "2")
+        assert (code, _end(lines)["why"]) == (3, "end of list")
+
+    @pytest.mark.parametrize("verb", ["get", "put"])
+    @pytest.mark.parametrize(
+        ("bucket_code", "expected"),
+        [("AccessDenied", (2, "configuration", 1)), ("NoSuchBucket", (2, "configuration", 1))]
+        + [("InvalidAccessKeyId", (2, "configuration", 1)), ("SlowDown", (3, "errors in a row", 5))]
+        + [("NoSuchKey", (3, "end of list", 8))],
+    )
+    def test_what_the_bucket_refuses(
+        self,
+        box: Box,
+        run: Run,
+        monkeypatch: pytest.MonkeyPatch,
+        bucket_code: str,
+        expected: tuple[int, str, int],
+        verb: str,
+    ) -> None:
+        photos = [box.photo(n, 200, 150) for n in range(8)]
+
+        def refuses(self: Any, *args: Any) -> Any:
+            raise ClientError({"Error": {"Code": bucket_code}}, "Object")
+
+        monkeypatch.setattr(LocalObjectStore, verb, refuses)
+        code, lines = run("run", "--parents-file", box.list(*photos), "--apply", "--threads", "1")
+        assert (code, _end(lines)["why"], _end(lines)["errors"]) == expected
+        assert {reason for _o, _k, _s, reason in _items(lines)} == {bucket_code}
+        assert box.ledger() == {}
+
+    def test_a_fault_after_the_limit_outranks_it(
+        self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The last photo of a limit meets a missing right: exit 2, not 0."""
+        limit_seen = threading.Event()
+        real_next = cli._Run.next
+
+        def following(self: Any) -> Any:
+            got = real_next(self)
+            if got is None:
+                limit_seen.set()
+            return got
+
+        def refuses(self: Any, key: str) -> bytes:
+            assert limit_seen.wait(20)  # the other thread has met the limit
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+        path = box.list(*[box.photo(n, 200, 150) for n in range(4)])
+        monkeypatch.setattr(cli._Run, "next", following)
+        monkeypatch.setattr(LocalObjectStore, "get", refuses)
+        args = ("--apply", "--threads", "2", "--limit", "1")
+        code, lines = run("run", "--parents-file", path, *args)
+        assert (code, _end(lines)["why"]) == (2, "configuration")
 
     def test_a_commit_that_fails_leaves_the_photo_open(
         self, box: Box, run: Run, monkeypatch: pytest.MonkeyPatch
@@ -502,7 +700,7 @@ class TestFaults:
         with monkeypatch.context() as patch:
             patch.setattr(Session, "commit", _commit)
             code, lines = run("run", "--parents-file", box.list(photo), "--apply")
-        assert code == 0 and _end(lines)["errors"] == 1 and _end(lines)["photos_done"] == 0
+        assert code == 3 and _end(lines)["errors"] == 1 and _end(lines)["photos_done"] == 0
         assert box.ledger() == {} and box.edges() == {}
 
     def test_a_right_the_role_lacks_stops_it_at_once_as_a_configuration_fault(
@@ -550,6 +748,9 @@ class TestFaults:
             assert code == 0 and end["refused"] == 1 and end["photos_done"] == 2
             assert json.loads(end["refused_reasons"]) == {"parent_size_mismatch": 1}
             assert _items(lines) == {("refused", "photo", photos[1], "parent_size_mismatch")}
+            assert end["photos_to_make"] == 0
+        counted = _end(run("run", "--parents-file", path)[1])
+        assert (counted["photos_to_make"], counted["refused"]) == (0, 1)
         assert box.ledger()[photos[1]] == ("refused", 1)
 
     def test_a_failed_photo_is_listed_and_tried_again_by_the_next_run(
@@ -563,7 +764,8 @@ class TestFaults:
         with monkeypatch.context() as patch:
             patch.setattr(maker, "mint_photo_tiers", _bug)
             code, lines = run("run", "--parents-file", box.list(photo), "--apply")
-        assert code == 0 and _end(lines)["failed"] == 1
+        assert (code, _end(lines)["why"], _end(lines)["failed"]) == (1, "end of list", 1)
+        assert _end(lines)["photos_to_make"] == 1  # still open
         assert _items(lines) == {("failed", "photo", photo, "ZeroDivisionError")}
         assert run("run", "--parents-file", box.list(photo), "--apply")[0] == 0
         assert box.ledger() == {photo: ("done", 2)}
@@ -705,6 +907,32 @@ class TestStatus:
         assert json.loads(end["refused_reasons"]) == {"parent_size_mismatch": 1}
         assert json.loads(end["photo_sizes"]) == _sizes(box, "sanitized")
         assert json.loads(end["mask_sizes"]) == _sizes(box, "mask")
+
+    @pytest.mark.parametrize(
+        ("fault", "expected", "why"),
+        [
+            (ProgrammingError, 2, "a right or a table is missing"),
+            (OperationalError, 3, "the database does not answer"),
+        ],
+    )
+    def test_what_the_database_refuses_is_said_in_words(
+        self,
+        run: Run,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: type[DBAPIError],
+        expected: int,
+        why: str,
+    ) -> None:
+        def _refuses(*args: Any) -> None:
+            raise fault("SELECT secret_column", None, PermissionError("host db.example"))
+
+        monkeypatch.setattr(cli, "ledger_numbers", _refuses)
+        code, lines = run("status")
+        end = _end(lines)
+        assert (code, end["code"], end["why"]) == (expected, "error", why)
+        assert end["reason"] == "PermissionError"
+        for kept_out in ("Traceback", "secret_column", "db.example"):
+            assert kept_out not in json.dumps(lines)
 
     def test_an_empty_ledger_is_all_zero(self, run: Run) -> None:
         code, lines = run("status")

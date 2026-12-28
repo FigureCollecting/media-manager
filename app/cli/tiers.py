@@ -32,16 +32,27 @@ photo_sizes and mask_sizes: for each size name its count, average_bytes and
 largest_bytes. ``status`` gives the same numbers for the whole ledger.
 photos_looked_at is below photos_listed only after a stop on errors.
 
+A photo that was taken down (app.publication.images_behind) is counted as
+withheld and gets no sizes; sizes it has already stay counted, they are stored.
+
 A store or database error leaves its parent open for the next run;
-ERRORS_IN_A_ROW of them stop this one.
+ERRORS_IN_A_ROW of them stop this one. An object that is not there or holds
+other bytes is an error, but adds nothing to that row. Parents whose last try
+failed come after all others, so that they cannot keep those from being made.
 
 ``--sandbox DIR`` uses ``DIR/masks.db`` (SQLite) and ``DIR/objects`` instead of
 the configured database and bucket (the layout of ``app.cli.masks --sandbox``);
 ``--media-dir`` keeps the objects in another directory.
 
-Exit status: 0 done (the list's end, the limit or the budget); 1 more than
-MAX_FAILED parents failed; 2 bad arguments (nothing ran), or a credential or
-right that is missing; 3 stopped by errors, run it again.
+Exit status:
+  0  the whole list is settled, or --limit or --budget-seconds ended the run
+     (``why`` says which; read errors and failed there);
+  1  parents failed: at the list's end, or stopped past MAX_FAILED;
+  2  bad arguments (nothing ran), or a credential, right or table is missing;
+  3  store or database errors: at the list's end, or stopped after
+     ERRORS_IN_A_ROW. Run it again; what stays is in the app.item lines.
+Failed outranks errors at the list's end. ``status``: 0, 2, or 3 when the
+database does not answer.
 """
 
 from __future__ import annotations
@@ -54,28 +65,37 @@ import re
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import case, create_engine, func, select
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.orm import Session
 
 from .. import telemetry
 from ..models import ImageMask, PublicObject, PublicTier, TierParent
 from ..object_store import LocalObjectStore, ObjectStore, S3ObjectStore
+from ..publication import images_behind
 from ..telemetry.db import name_connections
 from ..telemetry.events import EventLines
 from ..workers.raw_source import bucket_error_code, is_configuration_error
-from ..workers.tiers import LADDER, TIER_PIPELINE_VERSION, DecodedBytes, mint_parent
+from ..workers.tiers import (
+    LADDER,
+    TIER_PIPELINE_VERSION,
+    DecodedBytes,
+    TierStoreError,
+    mint_parent,
+)
 from .display_copy import BUCKET_CONFIG
 
 EXIT_DONE = 0
 EXIT_BREAKER = 1
 EXIT_USAGE = EXIT_CONFIG = 2
 EXIT_STOPPED = 3
+
+END_OF_LIST = "end of list"
 
 #: Store or database errors in a row that stop a run.
 ERRORS_IN_A_ROW = 5
@@ -220,12 +240,17 @@ class Parent:
 class Page:
     """What the database knows of some photos of the list (and their masks)."""
 
-    to_make: list[Parent]
-    done: list[Parent]
-    refused: list[tuple[Parent, str]]
-    unknown: list[tuple[Parent, str]]
+    to_make: list[Parent] = field(default_factory=list)
+    #: To make too; the last try failed.
+    failed_before: list[Parent] = field(default_factory=list)
+    done: list[Parent] = field(default_factory=list)
+    refused: list[tuple[Parent, str]] = field(default_factory=list)
+    unknown: list[tuple[Parent, str]] = field(default_factory=list)
+    #: Photos taken down (or behind a deleted capture): no sizes are made of
+    #: them, nor of masks no other photo here has.
+    withheld: list[Parent] = field(default_factory=list)
     #: The done ones' sizes: kind, edge, bytes.
-    sizes: list[tuple[str, int, int]]
+    sizes: list[tuple[str, int, int]] = field(default_factory=list)
 
 
 def _page(db: Session, photos: Sequence[str], seen: set[str], config: Config) -> Page:
@@ -245,19 +270,23 @@ def _page(db: Session, photos: Sequence[str], seen: set[str], config: Config) ->
             .order_by(ImageMask.id)
         ):
             masks.setdefault(source, []).append((mask or "", mask_kind))
-    page = Page([], [], [], [], [])
+    page = Page()
     parents: dict[str, Parent] = {}
+    #: The photos each parent is made for: itself, or those a mask belongs to.
+    photos_of: dict[str, list[str]] = {}
     for sha in photos:
         photo = Parent(sha, "photo")
         if kinds.get(sha) != "sanitized":
             page.unknown.append((photo, "not_a_registered_photo"))
             continue
         parents[sha] = photo
+        photos_of[sha] = [sha]
         for mask, registered_as in masks.get(sha, []):
             if registered_as != "mask":
                 page.unknown.append((Parent(mask, "mask"), "not_a_registered_mask"))
             elif mask not in seen:
                 parents.setdefault(mask, Parent(mask, "mask"))
+                photos_of.setdefault(mask, []).append(sha)
     ledger = {
         row.parent_sha256: row
         for row in db.execute(
@@ -273,6 +302,11 @@ def _page(db: Session, photos: Sequence[str], seen: set[str], config: Config) ->
             page.refused.append((parent, row.reason or ""))
         elif row is not None and row.state == "done" and row.max_edge_px >= config.max_edge:
             page.done.append(parent)
+        elif all(images_behind(db, photo) is None for photo in photos_of[sha]):
+            if parent.kind == "photo":
+                page.withheld.append(parent)
+        elif row is not None and row.state == "failed":
+            page.failed_before.append(parent)
         else:
             page.to_make.append(parent)
     for sha, edge, size in db.execute(
@@ -327,6 +361,30 @@ class _BetweenTransactions:
         self._store.put(key, data, content_type)
 
 
+class _GateBetweenTransactions(DecodedBytes):
+    """The gate all threads share, as ``mint_parent`` gets it here: the session's
+    transaction ends before the wait for room, so none is open while a picture
+    is decoded and scaled (nothing is written by then, as above)."""
+
+    def __init__(self, shared: DecodedBytes, db: Session) -> None:
+        self.shared = shared
+        self._db = db
+
+    @contextlib.contextmanager
+    def hold(self, size: int) -> Iterator[None]:
+        self._db.commit()
+        with self.shared.hold(size):
+            yield
+
+
+def _broken_object(exc: Exception) -> bool:
+    """The store answered, and this one parent's object is not there or holds
+    other bytes: says nothing about the next one."""
+    return (
+        isinstance(exc, FileNotFoundError | TierStoreError) or bucket_error_code(exc) == "NoSuchKey"
+    )
+
+
 class _Run:
     """One run over the list. Every field is read and written under ``lock``."""
 
@@ -345,11 +403,14 @@ class _Run:
         self.position = 0
         self.seen: set[str] = set()
         self.waiting: deque[Parent] = deque()
+        #: Made after everything else, so that they cannot keep it from being made.
+        self.failed_before: deque[Parent] = deque()
         self.numbers = Numbers()
         self.open: Counter[str] = Counter()
         self.made: Counter[str] = Counter()
         self.sizes_made = 0
         self.unknown = 0
+        self.withheld = 0
         self.tried = 0
         self.errors = 0
         self.errors_in_a_row = 0
@@ -370,10 +431,11 @@ class _Run:
             with contextlib.suppress(Exception):
                 db.close()
         self.position += len(photos)
-        self.seen.update(p.sha256 for p in (*page.to_make, *page.done))
+        self.seen.update(p.sha256 for p in (*page.to_make, *page.failed_before, *page.done))
         self.seen.update(p.sha256 for p, _reason in page.refused)
         self.waiting.extend(page.to_make)
-        self.open.update(p.kind for p in page.to_make)
+        self.failed_before.extend(page.failed_before)
+        self.open.update(p.kind for p in (*page.to_make, *page.failed_before))
         self.numbers.done.update(p.kind for p in page.done)
         for kind, edge, size in page.sizes:
             self.numbers.sizes.add(kind, edge, 1, size, size)
@@ -383,6 +445,9 @@ class _Run:
         for parent, reason in page.unknown:
             self.unknown += 1
             self.item("unknown", parent, reason)
+        for parent in page.withheld:
+            self.withheld += 1
+            self.item("withheld", parent, "not_live")
 
     def read_all(self) -> None:
         """Look up what is left of the list, to count it."""
@@ -394,15 +459,16 @@ class _Run:
         with self.lock:
             budget, limit = self.config.budget_seconds, self.config.limit
             while self.stop is None:
-                if budget is not None and time.monotonic() - self.started_at >= budget:
+                looked_at_all = self.position >= len(self.photos)
+                if looked_at_all and not self.waiting and not self.failed_before:
+                    self.stop = (EXIT_DONE, END_OF_LIST)
+                elif budget is not None and time.monotonic() - self.started_at >= budget:
                     self.stop = (EXIT_DONE, "budget")
                 elif limit is not None and self.tried >= limit:
                     self.stop = (EXIT_DONE, "limit")
-                elif self.waiting:
+                elif self.waiting or looked_at_all:
                     self.tried += 1
-                    return self.waiting.popleft()
-                elif self.position >= len(self.photos):
-                    self.stop = (EXIT_DONE, "end of list")
+                    return (self.waiting or self.failed_before).popleft()
                 else:
                     self.read_page()
             return None
@@ -417,7 +483,7 @@ class _Run:
                 _BetweenTransactions(store, db),
                 parent.sha256,
                 max_edge=self.config.max_edge,
-                gate=self.gate,
+                gate=_GateBetweenTransactions(self.gate, db),
             )
             sizes = [(tier.long_edge_px, tier.bytes) for tier in outcome.tiers]
             db.commit()
@@ -465,7 +531,7 @@ class _Run:
     def fault(self, parent: Parent, exc: Exception) -> None:
         with self.lock:
             self.errors += 1
-            self.errors_in_a_row += 1
+            self.errors_in_a_row += not _broken_object(exc)
             self.item("error", parent, bucket_error_code(exc) or type(exc).__name__)
             if isinstance(exc, ProgrammingError) or is_configuration_error(exc):
                 self.end(EXIT_CONFIG, "configuration")
@@ -503,11 +569,13 @@ def run_list(
             thread.start()
         for thread in threads:
             thread.join()
-    code, why = run.stop or (EXIT_DONE, "end of list")
+    code, why = run.stop or (EXIT_DONE, END_OF_LIST)
     if code == EXIT_DONE:  # what a limit or a budget left is counted too
         run.stop = None
         run.read_all()
         code, why = run.stop or (code, why)
+    if why == END_OF_LIST:  # nothing left to try, but not everything may be made
+        code = EXIT_BREAKER if run.numbers.failed else EXIT_STOPPED if run.errors else code
     emit(
         {
             "event": "end",
@@ -521,6 +589,7 @@ def run_list(
             "masks_made": run.made["mask"],
             "sizes_made": run.sizes_made,
             "unknown": run.unknown,
+            "withheld": run.withheld,
             "errors": run.errors,
             **run.numbers.fields(),
         }
@@ -601,6 +670,11 @@ def _status(args: argparse.Namespace, emit: Emit) -> int:
     db = _sessions(args)()
     try:
         numbers = ledger_numbers(db)
+    except DBAPIError as exc:
+        denied = isinstance(exc, ProgrammingError)
+        why = "a right or a table is missing" if denied else "the database does not answer"
+        emit({"event": "status", "why": why, "reason": type(exc.orig).__name__})
+        return EXIT_CONFIG if denied else EXIT_STOPPED
     finally:
         db.close()
     emit({"event": "status", **numbers.fields()})
