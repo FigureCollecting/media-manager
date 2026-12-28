@@ -63,7 +63,9 @@ fault, never read again, listed by ``refused_parents``) or ``failed`` (tried
 again). A store or database error is neither: it propagates, and the parent
 is simply not settled.
 
-Serving is app.publication.tier_servable: a tier has no status of its own.
+Serving is app.publication.size_servable (``/d/<parent>/<name>``, the name
+being ``edge_named``'s) and tier_servable (``/d/<the tier's own sha>``): a
+tier has no status of its own.
 """
 
 from __future__ import annotations
@@ -239,6 +241,19 @@ def ladder_for(width: int, height: int, *, max_edge: int | None = None) -> tuple
     if long_edge <= LADDER[-1]:
         edges.append(long_edge)
     return tuple(edge for edge in edges if max_edge is None or edge <= max_edge)
+
+
+def edge_named(name: int, long_edge: int) -> int | None:
+    """The long edge of the stored size that ``/d/<parent>/<name>`` stands
+    for, for a parent of ``long_edge``; None when the name has no file.
+    A name below the parent's edge is that rung; the smallest name from the
+    parent's edge up is the size at that edge itself (850 px: 1024). So every
+    edge of ``ladder_for`` has exactly one name, and no name enlarges."""
+    if name not in LADDER:
+        return None
+    if name < long_edge:
+        return name
+    return long_edge if all(rung < long_edge for rung in LADDER if rung < name) else None
 
 
 def draft_scale(width: int, height: int, limits: TierLimits) -> int:

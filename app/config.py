@@ -78,8 +78,8 @@ class Settings(BaseSettings):
     mask_mfc_official_gallery: bool = True
 
     # IMGREND: whether the public origin serves tiers (display-sized
-    # renditions, app.publication.tier_servable) at /d/<the tier's sha>. Off
-    # by default: the origin then never reads public_tiers, so a build with
+    # renditions) at /d/<the parent's sha>/<size> (app.publication.size_servable)
+    # and at /d/<the tier's sha> (tier_servable). Off by default: the origin then never reads public_tiers, so a build with
     # tiers can roll before migration 0011 and the origin role's SELECT grant
     # exist (reading without them would turn every miss into a 500), and
     # turning it off again withholds every tier at once. Env

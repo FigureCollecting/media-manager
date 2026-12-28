@@ -76,6 +76,7 @@ from .workers.mask_policy import (
     mask_eligibility,
     source_key,
 )
+from .workers.tiers import PARENT_KINDS, TIER_PIPELINE_VERSION, edge_named
 
 
 def store_revocations(db: Session, configured: Iterable[str] | None = None) -> Revoked:
@@ -248,6 +249,15 @@ def servable(
     return source is not None and mask_refusal(db, source, store_grants, revoked) is None
 
 
+def _captured_and_deleted(db: Session, sha256: str) -> bool:
+    """Whether an image whose bytes ARE the tier ``sha256`` (our rung captured
+    again as someone's original) is soft-deleted."""
+    dead = db.execute(
+        select(ImageModel.id).where(ImageModel.sha256 == sha256, ImageModel.deleted_at.is_not(None))
+    ).first()
+    return dead is not None
+
+
 def tier_servable(
     db: Session,
     sha256: str,
@@ -283,12 +293,7 @@ def tier_servable(
         .scalars()
         .all()
     )
-    if not rows:
-        return None
-    dead = db.execute(
-        select(ImageModel.id).where(ImageModel.sha256 == sha256, ImageModel.deleted_at.is_not(None))
-    ).first()
-    if dead is not None:
+    if not rows or _captured_and_deleted(db, sha256):
         return None
     if revoked is None:
         revoked = store_revocations(db, configured)
@@ -304,3 +309,32 @@ def tier_servable(
         if judged[row.parent_sha256]:
             return row
     return None
+
+
+def size_servable(
+    db: Session,
+    parent_sha256: str,
+    name: int,
+    store_grants: StoreGrants | None = None,
+    *,
+    configured: Iterable[str] | None = None,
+) -> PublicTier | None:
+    """The stored size to serve at ``/d/<parent_sha256>/<name>`` now, or None.
+
+    THE PARENT IS JUDGED, not the size: the photo or mask the address names,
+    by ``servable``, so its sizes go offline with it, at once. ``name`` stands
+    for one stored edge (app.workers.tiers.edge_named); the row is read by its
+    primary key, and one that is not there (not made yet) is not served. As in
+    ``tier_servable``, not while an image whose bytes ARE the size is
+    soft-deleted."""
+    parent = db.get(PublicObject, parent_sha256)
+    if parent is None or parent.kind not in PARENT_KINDS:
+        return None
+    edge = edge_named(name, max(parent.width, parent.height))
+    if edge is None:
+        return None
+    row = db.get(PublicTier, (parent_sha256, TIER_PIPELINE_VERSION, edge))
+    if row is None or _captured_and_deleted(db, row.sha256):
+        return None
+    revoked = store_revocations(db, configured)
+    return row if servable(db, parent, store_grants, revoked) else None

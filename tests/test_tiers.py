@@ -34,6 +34,7 @@ from app.workers.tiers import (
     Tier,
     TierLimits,
     TierRefusal,
+    edge_named,
     ladder_for,
     mint_mask_tiers,
     mint_photo_tiers,
@@ -274,6 +275,36 @@ class TestLadder:
         self, long_edge: int, max_edge: int, expected: tuple[int, ...]
     ) -> None:
         assert ladder_for(long_edge, 10, max_edge=max_edge) == expected
+
+    def test_every_stored_size_has_exactly_one_name_and_none_enlarges(self) -> None:
+        """For each long edge up to 5,000: the names that answer are the first
+        of the five, one for each edge of the ladder, in its order."""
+        for long_edge in range(1, 5001):
+            edges = ladder_for(long_edge, 1)
+            named = [edge_named(name, long_edge) for name in RUNGS]
+            assert named == [*edges, *[None] * (5 - len(edges))], long_edge
+
+    @pytest.mark.parametrize(
+        ("name", "long_edge", "expected"),
+        [
+            (512, 850, 512),
+            (1024, 850, 850),  # the smallest name from 850 up: its own size
+            (2048, 850, None),  # a second name for the same file
+            (1024, 1024, 1024),
+            (2048, 1024, None),
+            (2048, 2048, 2048),
+            (2048, 2049, 2048),
+            (128, 1, 1),
+            (256, 128, None),
+            (850, 850, None),  # an edge that is no name
+            (0, 850, None),
+            (4096, 5000, None),
+        ],
+    )
+    def test_a_size_name_stands_for_one_edge(
+        self, name: int, long_edge: int, expected: int | None
+    ) -> None:
+        assert edge_named(name, long_edge) == expected
 
 
 # --------------------------------------------------------------------------
