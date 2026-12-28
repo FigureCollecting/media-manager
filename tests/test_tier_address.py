@@ -20,7 +20,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import test_derivative_origin as origin
 from app.config import Settings, get_settings
 from app.db import get_db
 from app.derivative_main import app as origin_app
@@ -42,6 +41,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+
+import test_derivative_origin as origin
 from test_derivative_origin import seeded, shop_registered, store  # noqa: F401  (fixtures)
 
 SERVED = Settings(environment="test", media_tiers_served=True)
