@@ -1,4 +1,5 @@
-"""The public derivative origin: ``GET``/``HEAD /d/<64 lowercase hex>``.
+"""The public derivative origin: ``GET``/``HEAD /d/<64 lowercase hex>`` and
+``/d/<64 lowercase hex>/<128, 256, 512, 1024 or 2048>``.
 
 Its contract is fc-infra ``nodes/fc-app-01/edge/README.md``, "The public image
 address (ADDR-1)": ``MEDIA_PUBLIC_BASE_URL = https://images.figurecollecting.com/d``
@@ -8,8 +9,16 @@ answers it.
 A SEPARATE ASGI APP, NEVER ``app.main`` (image track I11): ``app.main`` mounts
 every router -- auth, images, the integer-id serve routes, external refs,
 albums -- and none of them may be reachable through the public address.
-This app mounts exactly ``/healthz`` and ``/d/{sha256}``; anything else,
-including any other method on ``/d/``, is a bodiless 404.
+This app mounts exactly ``/healthz``, ``/d/{sha256}`` and
+``/d/{sha256}/{size}``; anything else, including any other method on
+``/d/``, is a bodiless 404.
+
+A SIZE UNDER ITS PARENT'S ADDRESS. ``/d/<sha of a photo or mask>/<size>``
+answers one of its stored sizes, once MEDIA_TIERS_SERVED is set (a 404 until
+then, read from nothing). ``size`` is a name, one for each stored file
+(app.workers.tiers.edge_named). The PARENT is judged, on every request, as at
+its own address (app.publication.size_servable); the ETag and the check of
+the bytes are the size's own sha-256, and the parent's bytes are never read.
 
 THE ADDRESS IS THE CAPABILITY. Only rows of ``public_objects`` are served --
 our clean derivatives and our masks -- and, once MEDIA_TIERS_SERVED is set,
@@ -31,7 +40,9 @@ are sent: content cached forever on phones must be exactly what its address
 names, and a store that returns anything else is a 500 that is never cached.
 
 CACHING. ``public, max-age=31536000, immutable``: the address can never name
-other bytes. The request's ``Cache-Control``/``Pragma``/``If-None-Match`` are
+other bytes (a size's never does within one TIER_PIPELINE_VERSION: the first
+one registered is kept; after a new version a cached copy stays the old
+encoding of the same picture). The request's ``Cache-Control``/``Pragma``/``If-None-Match`` are
 not read -- the app's service worker sends ``no-cache`` on every fetch, and
 the answer is the same bytes whatever it asks. 404s and 500s are
 ``no-store`` -- a judgment that raises included: a mask registered tomorrow
@@ -67,7 +78,7 @@ from .config import Settings, get_settings
 from .db import get_db
 from .models import PublicObject, PublicTier
 from .object_store import ObjectStore, S3ObjectStore
-from .publication import servable, store_revocations, tier_servable
+from .publication import servable, size_servable, store_revocations, tier_servable
 from .telemetry.db import name_connections
 from .telemetry.http import AccessLogMiddleware
 
@@ -76,7 +87,7 @@ logger = logging.getLogger(__name__)
 #: The whole grammar, matched on the path as the server presents it (ASGI
 #: ``raw_path``, not the decoded path), so a percent-encoded alias
 #: (``/d%2F<sha>``, ``/d/%62...``) is not the address.
-_DERIVATIVE_PATH = re.compile(rb"/d/[0-9a-f]{64}")
+_DERIVATIVE_PATH = re.compile(rb"/d/[0-9a-f]{64}(/(128|256|512|1024|2048))?")
 
 IMMUTABLE = "public, max-age=31536000, immutable"
 
@@ -125,8 +136,8 @@ app = FastAPI(
 async def only_the_grammar(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
-    """Everything that is not GET/HEAD /d/<64 lowercase hex> (no query) or
-    GET /healthz, as the server presents it, is a 404 -- decided before any
+    """Everything that is not GET/HEAD /d/<64 lowercase hex>, alone or with
+    one of the five size names (no query), or GET /healthz, as the server presents it, is a 404 -- decided before any
     route, database or store. The app cannot see what the server drops
     before it: uvicorn strips an empty ``?`` and a ``#fragment``, so
     ``/d/<sha>?`` reaches it as ``/d/<sha>`` (the same bytes, harmless)."""
@@ -177,9 +188,36 @@ def derivative(
     except Exception as exc:
         logger.error("derivative_unjudged", extra={"sha256": sha256, "error": type(exc).__name__})
         return _bare(500)
-    if found is None:
+    return _bare(404) if found is None else _send(found, store)
+
+
+@app.api_route("/d/{sha256}/{size}", methods=["GET", "HEAD"])
+def derivative_size(
+    sha256: str,
+    size: int,
+    db: Session = Depends(get_db),  # noqa: B008
+    store: ObjectStore = Depends(get_object_store),  # noqa: B008
+    settings: Settings = Depends(get_settings),  # noqa: B008
+) -> Response:
+    if not settings.media_tiers_served:
         return _bare(404)
-    obj = found
+    try:
+        found = size_servable(
+            db, sha256, size, settings.mask_store_grants, configured=settings.mask_store_revoked
+        )
+    except Exception as exc:
+        logger.error(
+            "derivative_unjudged",
+            extra={"sha256": sha256, "size": size, "error": type(exc).__name__},
+        )
+        return _bare(500)
+    return _bare(404) if found is None else _send(found, store)
+
+
+def _send(obj: PublicObject | PublicTier, store: ObjectStore) -> Response:
+    """``obj``'s bytes, checked against its own sha-256; a 500 when the store
+    does not hold exactly them."""
+    sha256 = obj.sha256
     try:
         data = store.get(obj.storage_key)
     except Exception as exc:

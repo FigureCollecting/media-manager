@@ -215,9 +215,9 @@ def _asgi_get(path: str, *, raw_path: bytes | None = None, query: bytes = b"") -
 
 
 class TestRoutes:
-    def test_the_app_mounts_only_healthz_and_the_derivative_path(self) -> None:
+    def test_the_app_mounts_only_healthz_and_the_derivative_paths(self) -> None:
         paths = {getattr(r, "path", None) for r in origin_app.routes}
-        assert paths == {"/healthz", "/d/{sha256}"}
+        assert paths == {"/healthz", "/d/{sha256}", "/d/{sha256}/{size}"}
 
     def test_healthz(self, client: TestClient) -> None:
         resp = client.get("/healthz")
