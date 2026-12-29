@@ -36,6 +36,12 @@ _HEAD = """BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 _TAIL = "ROLLBACK;\n"
 
 _SUPPRESSED = "(pi.state = 'suppressed' OR pi.suppressed_at IS NOT NULL)"
+#: The originals a person listed on the spine as no photo (its migration 0060):
+#: a store's "no image" graphic. Read once a statement; an empty list leaves
+#: every original in.
+_LISTED = "ARRAY(SELECT x.sha256 FROM not_a_photo x WHERE x.removed_at IS NULL)"
+#: Whether the original is a photo at all; every query for work asks it.
+A_PHOTO = f"b.sha256 <> ALL ({_LISTED})"
 #: Each merged figure and the entry it ended at, through every later merge.
 #: One whose merges never end (a loop) has no entry here, and is not active.
 _MERGED = """moved(id, head) AS (
@@ -99,6 +105,7 @@ judged AS MATERIALIZED (
       WHEN count(pi.id) = 0 THEN 'no_capture'
       WHEN bool_or({_SUPPRESSED}) THEN 'suppressed'
       WHEN bool_or(b.visibility IS DISTINCT FROM 'visible') THEN 'hidden'
+      WHEN o.sha = ANY ({_LISTED}) THEN 'not_a_photo'
       WHEN bool_or(f.status IS DISTINCT FROM 'active') THEN 'inactive_figure'
       WHEN bool_or(coalesce(u.url, '') = '') THEN 'no_address'
       ELSE 'complete' END AS outcome
@@ -134,6 +141,7 @@ captured AS MATERIALIZED (
   FROM product_image pi
   JOIN source s ON s.id = pi.source_id
   JOIN raw.blob b ON b.sha256 = pi.blob_sha256 AND b.visibility = 'visible'
+    AND {A_PHOTO}
   {_FIGURE_JOINS}
   LEFT JOIN families m ON m.head = f.id
   WHERE {_range(prefix)}
@@ -167,7 +175,8 @@ def origins_worklist_sql(prefixes: Sequence[str] = ALL_PREFIXES) -> str:
     """On the SPINE database: every capture of the originals whose sha starts
     with one of ``prefixes`` (hex; by default the whole spine), whatever its
     site or its source's permission: an origin that refuses a mask must be
-    recorded like any other. Left out, and counted: a suppressed capture, and
+    recorded like any other. Left out whole: an original that is hidden or
+    listed as no photo. Left out, and counted: a suppressed capture, and
     one of a figure that is not active (a merged one is as active as the entry
     its merges end at). ``product_id`` is the figure it was captured for,
     merged or not, as the seeders record it; ``family``, for looking up

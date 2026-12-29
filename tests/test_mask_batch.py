@@ -3736,13 +3736,17 @@ def test_the_stores_worklist_refuses_bad_input(kwargs: dict[str, Any], why: str)
         mb.stores_worklist_sql(**kwargs)
 
 
-def test_the_mfc_lists_sql_is_unchanged_by_the_split() -> None:
-    """The catalog and gallery lists keep their exact text (the live batch's
-    lists were built with it)."""
+def test_every_work_list_asks_the_same_of_an_original() -> None:
+    """The catalog and gallery lists are one site's, the store list every
+    site's; what makes an original live work is one text for all."""
     assert mb._IMAGE_JOINS.startswith("JOIN source s ON s.id = pi.source_id\n")
     assert "WHERE s.site = 'mfc'\n  AND pi.state <> 'suppressed'" in mb._IMAGE_JOINS
     assert "s.site" not in mb._ANY_SITE_JOINS
-    assert mb._ANY_SITE_JOINS.endswith("AND b.visibility = 'visible'")
+    for joins in (mb._IMAGE_JOINS, mb._ANY_SITE_JOINS):
+        assert joins.endswith(
+            "AND b.visibility = 'visible' AND b.sha256 <> ALL"
+            " (ARRAY(SELECT x.sha256 FROM not_a_photo x WHERE x.removed_at IS NULL))"
+        )
 
 
 def test_main_prints_the_stores_worklist(capsys: pytest.CaptureFixture[str]) -> None:
