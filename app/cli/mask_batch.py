@@ -197,6 +197,7 @@ from ..workers.raw_source import (
 from ..workers.raw_source import decode_stored as _decode
 from ..workers.stage_timing import STAGES, DatabaseSeconds, StageTimings, timed
 from .origin_export import (
+    A_PHOTO,
     ALL_PREFIXES,
     empty_originals_sql,
     origins_outcomes_sql,
@@ -1935,13 +1936,13 @@ _IMAGE_COLUMNS = """json_build_object(
     'position', pi.position,
     'source_class', pi.source_class)"""
 
-_IMAGE_JOINS = """JOIN source s ON s.id = pi.source_id
+_IMAGE_JOINS = f"""JOIN source s ON s.id = pi.source_id
 JOIN raw.blob b ON b.sha256 = pi.blob_sha256
 JOIN raw.capture c ON c.id = pi.origin_capture_id AND c.fetched_at = pi.origin_captured_at
 JOIN raw.url u ON u.id = c.url_id
 WHERE s.site = 'mfc'
   AND pi.state <> 'suppressed' AND pi.suppressed_at IS NULL
-  AND b.visibility = 'visible'"""
+  AND b.visibility = 'visible' AND {A_PHOTO}"""
 #: SHOW1: the same joins and liveness, every site (the store work list).
 _ANY_SITE_JOINS = _IMAGE_JOINS.replace("WHERE s.site = 'mfc'\n  AND ", "WHERE ")
 _SITE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,49}")

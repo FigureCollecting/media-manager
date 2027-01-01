@@ -57,6 +57,7 @@ CREATE TABLE product_image (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   blob_sha256 bytea NOT NULL,
   origin_capture_id uuid, origin_captured_at timestamptz, position int,
   state text NOT NULL DEFAULT 'derived', suppressed_at timestamptz, source_class text);
+CREATE TABLE not_a_photo (sha256 bytea PRIMARY KEY, removed_at timestamptz);
 INSERT INTO source VALUES (1, 'mfc'), (2, 'amiami'), (3, 'unlisted');
 """
 
@@ -120,9 +121,19 @@ def _depict(
     hidden: bool = False,
     address: str = "given",
     figure: tuple[str, ...] = ("active",),
+    listed: str = "",
 ) -> None:
-    """The spine's rows for one capture."""
+    """The spine's rows for one capture; ``listed``: its original is listed as
+    no photo (``now``), or was (``off``)."""
     _figure(db, row.product_id, figure)
+    if listed:
+        db.execute(
+            text(
+                "INSERT INTO not_a_photo VALUES (decode(:sha, 'hex'),"
+                " CASE WHEN :off THEN now() END) ON CONFLICT DO NOTHING"
+            ),
+            {"sha": row.blob_sha256, "off": listed == "off"},
+        )
     n = db.execute(text("SELECT count(*) + 1 FROM product_image")).scalar_one()
     values = {
         "n": n, "sha": row.blob_sha256, "url": "" if address == "blank" else row.url,
@@ -165,8 +176,11 @@ CASES: dict[str, tuple[list[dict[str, Any]], str]] = {
     "merged-into-hidden": ([{"figure": ("merged", "soft_hidden")}], "inactive_figure"),
     "merged-in-a-loop": ([{"figure": ("merged", "loop")}], "inactive_figure"),
     "no-capture": ([], "no_capture"),
+    "listed": ([{"listed": "now"}], "not_a_photo"),
+    "listed-twice": ([{"listed": "now"}, {}], "not_a_photo"),
+    "listed-once": ([{"listed": "off"}], "complete"),
 }
-SERVED = {"live", "live-twice", "merged", "merged-twice"}
+SERVED = {"live", "live-twice", "merged", "merged-twice", "listed-once"}
 
 
 def test_only_what_the_spine_places_whole_is_served_again(world: _World, tmp_path: Path) -> None:
@@ -210,7 +224,7 @@ def test_only_what_the_spine_places_whole_is_served_again(world: _World, tmp_pat
 
     report = rep.record_missing_origins(db, OriginExport([worklist]), dry_run=False)
 
-    assert (report["written"], report["counts"]["links_for_merged_figures"]) == (5, 2)
+    assert (report["written"], report["counts"]["links_for_merged_figures"]) == (6, 2)
     assert {name for name, copy in copies.items() if world.why(copy) is None} == SERVED
     assert {world.why(copies[name]) for name in CASES.keys() - SERVED} == {"no_origin"}
     assert report["kept_refused_by"] == {
@@ -230,7 +244,7 @@ def test_only_what_the_spine_places_whole_is_served_again(world: _World, tmp_pat
         {"empty": empty},
     ).scalars()
     # each under the figure it was captured for, merged since or not
-    assert list(statuses) == ["active"] * 3 + ["merged"] * 2
+    assert list(statuses) == ["active"] * 4 + ["merged"] * 2
 
 
 def test_every_figure_of_a_family_names_all_of_it(world: _World, tmp_path: Path) -> None:

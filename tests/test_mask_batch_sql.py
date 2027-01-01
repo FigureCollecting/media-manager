@@ -101,6 +101,7 @@ CREATE TABLE product_image (
     ('manufacturer_press','retailer_studio','user_photo','unknown')),
   FOREIGN KEY (origin_capture_id, origin_captured_at) REFERENCES raw.capture(id, fetched_at)
 );
+CREATE TABLE not_a_photo (sha256 bytea PRIMARY KEY, removed_at timestamptz);
 """
 
 
@@ -188,6 +189,10 @@ SPINE_ROWS = (
         url="https://img.amiami.example/86.jpg",
         source_class="manufacturer_press",
     )
+    # listed as no photo: in no list (the gallery's class puts it in reach of every query);
+    # 84 was listed and taken off again
+    + _image(87, OWNED, url=GALLERY.format(n=87), source_class="manufacturer_press")
+    + f"INSERT INTO not_a_photo VALUES ('\\x{_sha(87)}', NULL), ('\\x{_sha(84)}', now());\n"
 )
 
 
