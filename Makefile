@@ -2,7 +2,7 @@ SHELL := /bin/bash
 
 export PYTHONWARNINGS=ignore
 
-.PHONY: dev-up dev-down db-upgrade logs stubs test plan-guard token
+.PHONY: dev-up dev-down db-upgrade logs stubs test plan-guard pictures-check token
 
 dev-up:
 	docker compose up -d --build
@@ -25,6 +25,12 @@ test: stubs
 # -W: the file-wide PYTHONWARNINGS=ignore would hide an overdue REGISTRY entry's warning
 plan-guard: stubs
 	poetry run pytest -q -m plan_guard -W default::UserWarning
+
+# The picture step (app/pictures) on the runtime's own libvips, with no network and hostile files under a hard cap.
+pictures-check:
+	docker build -q -t media-manager-pictures-check -f tests/pictures.Dockerfile tests/fixtures/pictures
+	docker run --rm --init --network none --read-only --tmpfs /tmp --cpus 2 -m 1g --ulimit core=1 \
+		-v "$(CURDIR)":/src:ro media-manager-pictures-check
 
 token:
 	@[ -n "$(USER_ID)" ] || (echo "USER_ID is required"; exit 1)

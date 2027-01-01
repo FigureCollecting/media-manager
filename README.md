@@ -51,6 +51,14 @@ Testing:
 
 - Run locally: `make test` (requires Python 3.12 + Poetry). Integration tests are skipped unless backing services are available.
 
+Picture step (`app/pictures`; a library and its decoder process, no route uses it yet):
+
+- `make_renditions(data)` turns an uploaded JPEG, PNG, WebP or HEIC into five files: a JPEG of at most 2048 px on its long edge, WebP of 512, 1024 and 1600, JPEG of 1024, never larger than the picture. They are upright, in sRGB and carry no metadata. Anything else is `Refused` with one of seven fixed codes. At most 20 MiB and 50 megapixels.
+- The decoding runs in a child process of its own for each picture, with limits on memory, CPU, time and output. Before it looks at the picture it gives up every system call but the few that decoding needs (`_ALLOWED` in `app/pictures/child.py`, measured on libvips 8.15 and 8.16); any other call ends it. So it cannot open a file or a socket, start a program, or reach another process.
+- If a new version of libvips needs one more call, every picture that uses it fails with `the decoder made a forbidden call`, and `make pictures-check` shows it first.
+- A process that holds a key must not decode beside it: run `python -m app.pictures.server <socket path>` in a second container and call `PictureDecoder(<socket path>).make_renditions(data)`. The socket is for its user and group only. The server decodes one picture at a time. `python -m app.pictures.probe <socket path>` exits 0 if it is alive, also while it is at work.
+- `make pictures-check` runs its tests without a network, on the same Debian libvips as `Dockerfile.api`. All pictures in them are made by `tests/picture_fixtures.py`.
+
 Logs and traces (LG-U11, `app/telemetry`):
 
 - Every process writes the estate's log line on stdout, the shape of fc-shared 1.8.0's server logger: one JSON object per line, `time level service version event msg call code duration_ms peer trace_id span_id job err queue_ms` in that order, then the line's own snake_case fields. `tests/test_telemetry_log.py` compares the lines with lines fc-shared's own logger wrote for the same input (`tests/fixtures/log_shape/`) and checks every line against fc-shared's published `log-shape.schema.json`.
