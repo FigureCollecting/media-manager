@@ -84,8 +84,8 @@ markers = [
 # CI puts the data of several jobs together, and one of them runs in a container
 # with another path to the same files.
 relative_files = true
-# Generated in the build from the pinned proto (scripts/gen_spine_stubs.py).
-omit = ["app/spine/media_v1/media_pb2*"]
+# Generated in the build (scripts/gen_spine_stubs.py, scripts/gen_picture_stubs.py).
+omit = ["app/spine/media_v1/media_pb2*", "app/picture_store/v1/pictures_pb2*"]
 
 [tool.coverage.report]
 # Coverage minimum: a pytest --cov run below this total fails (line coverage,

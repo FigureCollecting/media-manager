@@ -18,6 +18,7 @@ logs:
 
 stubs:
 	poetry run python scripts/gen_spine_stubs.py
+	poetry run python scripts/gen_picture_stubs.py
 
 test: stubs
 	poetry run pytest -q

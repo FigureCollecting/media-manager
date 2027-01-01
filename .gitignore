@@ -44,3 +44,7 @@ test_debug*.db
 # media.v1 stubs, generated in the build (scripts/gen_spine_stubs.py)
 app/spine/media_v1/media_pb2*.py
 app/spine/media_v1/media_pb2*.pyi
+
+# media.pictures.v1 stubs, generated in the build (scripts/gen_picture_stubs.py)
+app/picture_store/v1/pictures_pb2*.py
+app/picture_store/v1/pictures_pb2*.pyi

@@ -1,0 +1,70 @@
+syntax = "proto3";
+package media.pictures.v1;
+
+// A small picture store for one tenant's pages. The tenant is the caller's mesh identity; no message carries it.
+// The store never keeps the bytes it was sent: only clean copies (upright, sRGB, no metadata of any kind).
+// It knows no caption, name, event or audience. The caller decides who may see a picture before it asks.
+service PictureStoreService {
+  // Checks, cleans and stores one picture. Safe to repeat with the same id and the same bytes.
+  rpc PutPicture(stream PutPictureRequest) returns (PutPictureResponse);
+  rpc GetRendition(GetRenditionRequest) returns (stream GetRenditionResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Removes every stored object of the picture, lists again, and answers only when none is left. Safe to repeat.
+  rpc DeletePicture(DeletePictureRequest) returns (DeletePictureResponse);
+  // For the nightly comparison: this tenant's ids only.
+  rpc ListPictures(ListPicturesRequest) returns (ListPicturesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+enum Rendition {
+  RENDITION_UNSPECIFIED = 0;
+  RENDITION_WEBP_512 = 1;    // long edge in px; never larger than the picture
+  RENDITION_WEBP_1024 = 2;
+  RENDITION_WEBP_1600 = 3;
+  RENDITION_JPEG_1024 = 4;   // old browsers
+  RENDITION_JPEG_2048 = 5;   // the clean master: at most 2048 px; for print and later sizes, never sent to browsers
+}
+
+message PutPictureRequest {
+  oneof part {
+    Head head = 1;           // first message, once
+    bytes chunk = 2;         // at most 64 KiB
+  }
+  message Head {
+    string picture_id = 1;   // a random UUID from the caller; used once, never again after a delete
+    int64 size_bytes = 2;    // at most 20 MiB
+    bytes sha256 = 3;        // of the bytes sent
+  }
+}
+
+message RenditionInfo {
+  Rendition rendition = 1;
+  string mime_type = 2;
+  int32 width = 3;
+  int32 height = 4;
+  int64 size_bytes = 5;
+  bytes sha256 = 6;          // the caller's ETag
+}
+
+message PutPictureResponse {
+  string picture_id = 1;
+  // One entry per rendition, always all five. A small picture is stored at its own size, so widths may repeat.
+  repeated RenditionInfo renditions = 2;
+  string pipeline_version = 3;
+}
+
+message GetRenditionRequest { string picture_id = 1; Rendition rendition = 2; }
+message GetRenditionResponse {
+  oneof part {
+    RenditionInfo info = 1;  // first message, once
+    bytes chunk = 2;         // at most 64 KiB
+  }
+}
+
+message DeletePictureRequest { string picture_id = 1; }
+message DeletePictureResponse { int32 objects_deleted = 1; }
+
+message ListPicturesRequest { int32 page_size = 1; string page_token = 2; }
+message ListPicturesResponse { repeated string picture_ids = 1; string next_page_token = 2; }
