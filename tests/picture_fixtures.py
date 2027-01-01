@@ -24,8 +24,9 @@ RGB = {name: tuple(value) for name, value in HEVC["colours"].items()}
 BLOCKS = (("red", "green", "blue"), ("yellow", "cyan", "grey"))
 P3_RED = RGB["p3red"]
 
-LATITUDE = struct.pack(">6I", 12, 1, 34, 1, 5678, 100)
-LONGITUDE = struct.pack(">6I", 98, 1, 7, 1, 6543, 100)
+#: A made-up place, as the GPS directory stores it: the bytes a test looks for again in the output.
+DEGREES_NORTH = struct.pack(">6I", 12, 1, 34, 1, 5678, 100)
+DEGREES_EAST = struct.pack(">6I", 98, 1, 7, 1, 6543, 100)
 THUMBNAIL_MARK = b"PLANTED-THUMBNAIL"
 TAIL = b"<script>PLANTED-TAIL</script>PK\x03\x04PLANTED-ZIP"
 XMP = (
@@ -36,8 +37,8 @@ XMP = (
 PLANTED = {
     "exif": b"PLANTED-CAMERA",
     "artist": b"PLANTED-ARTIST",
-    "gps latitude": LATITUDE,
-    "gps longitude": LONGITUDE,
+    "degrees north": DEGREES_NORTH,
+    "degrees east": DEGREES_EAST,
     "thumbnail": THUMBNAIL_MARK,
     "xmp": b"PLANTED-XMP",
     "icc": b"PLANTED-PROFILE",
@@ -96,7 +97,7 @@ def exif(orientation: int = 1) -> bytes:
     heap_at = 8 + (2 + 4 * 12 + 4) + (2 + 4 * 12 + 4) + (2 + 3 * 12 + 4)
     gps_at, ifd1_at = 8 + 54, 8 + 54 + 54
     offsets, heap = [], b""
-    for blob in (camera, artist, LATITUDE, LONGITUDE, thumb):
+    for blob in (camera, artist, DEGREES_NORTH, DEGREES_EAST, thumb):
         offsets.append(heap_at + len(heap))
         heap += blob + b"\0" * (len(blob) % 2)
     at = [struct.pack(">I", offset) for offset in offsets]

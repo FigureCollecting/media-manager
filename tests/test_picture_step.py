@@ -119,7 +119,7 @@ def inputs_of(kind: str, data: bytes) -> dict[str, bytes]:
         found = {
             "exif": tags[0x010F].encode(),
             "gps": struct.pack(">6I", *(n for v in gps[2] for n in (v.numerator, v.denominator)))
-            and fx.LATITUDE,
+            and fx.DEGREES_NORTH,
             "icc": picture.info["icc_profile"],
         }
         picture.load()
@@ -143,7 +143,7 @@ def inputs_of(kind: str, data: bytes) -> dict[str, bytes]:
 )
 def test_metadata_is_in_the_input_and_gone_from_every_output(kind: str, data: bytes) -> None:
     found = inputs_of(kind, data)
-    marks = {**fx.PLANTED, "gps": fx.LATITUDE}
+    marks = {**fx.PLANTED, "gps": fx.DEGREES_NORTH}
     for what, where in found.items():
         assert marks[what] in where, f"{what} is not in the input: the test would prove nothing"
     assert data.endswith(fx.TAIL)
