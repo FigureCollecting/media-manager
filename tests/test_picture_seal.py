@@ -46,7 +46,8 @@ os.write(1, " ".join(survived).encode())
 def test_of_all_calls_only_these_are_survived() -> None:
     status, said = run(EVERY_CALL, Limits(cpu_seconds=60), sealed=False)
     assert status == 0
-    # Newer kernels on x86 answer these two before any filter, and refuse them to anyone but their own probes.
+    # Two calls never reach a filter on newer x86 kernels, which refuse them to anyone but their own probes. Seen on
+    # 7.0: 335 ends the child with SIGILL, 336 answers EPROTO. Kernel 6.6 knows neither, and the filter ends the child.
     survived = set(said.decode().split()) - {"uretprobe", "335", "uprobe", "336"}
     assert survived == {name for group in SURVIVED for name in group.split()}
 

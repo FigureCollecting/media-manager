@@ -102,6 +102,12 @@ def test_the_workflow_follows_the_rules() -> None:
     assert problems(BUILD) == []
 
 
+def test_every_job_names_its_runner() -> None:
+    """``ubuntu-latest`` moved to another release under us, with other libraries and another kernel."""
+    runners = {job_id: job.get("runs-on") for job_id, job in BUILD["jobs"].items()}
+    assert runners == dict.fromkeys(BUILD["jobs"], "ubuntu-24.04")
+
+
 def test_the_pictures_are_tested_on_the_system_that_ships() -> None:
     """Its libheif decides how much memory a HEIC takes, its C library which system calls are made."""
     dockerfile = (ROOT / "Dockerfile.api").read_text(encoding="utf-8")

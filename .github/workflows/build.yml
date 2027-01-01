@@ -12,7 +12,7 @@ permissions:
 jobs:
   lint:
     name: Lint and Type Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout code
@@ -46,7 +46,7 @@ jobs:
   # together are the whole suite, each test once.
   test-shard:
     name: Test shard (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A deadlock fails the job instead of running to GitHub's 6 h default (each
     # test is stopped first, at pytest-timeout's limit in pyproject.toml).
     # About twice what the slowest part takes.
@@ -69,8 +69,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      # Only so that the picture tests can be imported and counted here; they run
+      # in the job below. libvips-dev would fetch 377 packages instead of 95.
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libvips-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvips42t64
 
       - name: Install Poetry
         run: pip install poetry
@@ -103,7 +105,7 @@ jobs:
   # next, and the runner's is not the one that ships.
   test-pictures:
     name: Test shard (pictures)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
       image: python:3.12.16-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
       options: --init
@@ -145,7 +147,7 @@ jobs:
   # passed.
   test:
     name: Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [test-shard, test-pictures]
     if: always()
     timeout-minutes: 10
@@ -186,7 +188,7 @@ jobs:
 
   build:
     name: Build Application
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [lint, test]
 
     steps:
