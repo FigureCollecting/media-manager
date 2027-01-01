@@ -59,6 +59,17 @@ Picture step (`app/pictures`; a library and its decoder process, no route uses i
 - A process that holds a key must not decode beside it: run `python -m app.pictures.server <socket path>` in a second container and call `PictureDecoder(<socket path>).make_renditions(data)`. The socket is for its user and group only. The server decodes one picture at a time. `python -m app.pictures.probe <socket path>` exits 0 if it is alive, also while it is at work.
 - `make pictures-check` runs its tests without a network, on the same Debian libvips as `Dockerfile.api`. All pictures in them are made by `tests/picture_fixtures.py`.
 
+Picture store (`app/picture_store`; a gRPC service of its own, `python -m app.picture_store.server`; nothing deploys it yet):
+
+- `proto/media/pictures/v1/pictures.proto`: put, get, delete and list the five files of a picture, for several tenants. The stubs are generated in the build (`scripts/gen_picture_stubs.py`). It has no database and never stores the bytes it was sent.
+- The tenant is the caller's mesh identity (`l5d-client-id`), matched whole. Each tenant has its own settings file, bucket, key file, prefix and decoder (`app.pictures.server`, in a container of its own); a second tenant needs two more files, one more decoder and no code (`app/picture_store/config.py` describes the files). It refuses to start when two tenants share an identity, a bucket, a key or a decoder, or when others can read a key file.
+- A picture exists once its `manifest` is written, last. Delete removes the manifest first and answers only when a new listing is empty. It also stops a put of the same id, through this process's memory, so the service runs as ONE replica and refuses to start without `PICTURES_REPLICAS=1`.
+- The bucket must keep no old versions: there a delete would only hide the object. The service notices and refuses.
+- Each tenant has its own number of calls in progress (`CALLS` in `app/picture_store/service.py`); one more is UNAVAILABLE at once, before any of it is read. Every call ends by itself (`Times`): a silent one after 5 s, a reader that does not read after 30 s. A message over 68 KiB is refused by gRPC itself, RESOURCE_EXHAUSTED.
+- A put waits for its turn only once all its bytes have arrived, so a slow upload holds up nobody, not even its own tenant.
+- Memory: about 55 MiB idle plus at most 140 MiB for each tenant at all its limits, three whole uploads among them (measured with two: up to 335 MiB). Give it 512 MiB for two tenants and 704 MiB for three.
+- Logs: one `rpc.in` line per call, and per tenant `app.sweep` (leftovers older than an hour are removed) and `app.counters` every hour.
+
 Logs and traces (LG-U11, `app/telemetry`):
 
 - Every process writes the estate's log line on stdout, the shape of fc-shared 1.8.0's server logger: one JSON object per line, `time level service version event msg call code duration_ms peer trace_id span_id job err queue_ms` in that order, then the line's own snake_case fields. `tests/test_telemetry_log.py` compares the lines with lines fc-shared's own logger wrote for the same input (`tests/fixtures/log_shape/`) and checks every line against fc-shared's published `log-shape.schema.json`.

@@ -32,6 +32,9 @@ jobs:
       - name: Generate media.v1 stubs from the pinned proto
         run: poetry run python scripts/gen_spine_stubs.py
 
+      - name: Generate the picture store's stubs
+        run: poetry run python scripts/gen_picture_stubs.py
+
       - name: Run ruff linter
         run: poetry run ruff check app/ tests/
 
@@ -82,6 +85,9 @@ jobs:
       - name: Generate media.v1 stubs from the pinned proto
         run: poetry run python scripts/gen_spine_stubs.py
 
+      - name: Generate the picture store's stubs
+        run: poetry run python scripts/gen_picture_stubs.py
+
       # The coverage limit holds for the whole suite: the last job checks it. The
       # time limit is about twice what the slowest shard takes (each test is
       # stopped first, at pytest-timeout's limit in pyproject.toml).
@@ -128,6 +134,9 @@ jobs:
 
       - name: Generate media.v1 stubs from the pinned proto
         run: poetry run python scripts/gen_spine_stubs.py
+
+      - name: Generate the picture store's stubs
+        run: poetry run python scripts/gen_picture_stubs.py
 
       - name: Run this shard's tests with coverage
         timeout-minutes: 20
