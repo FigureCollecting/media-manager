@@ -46,8 +46,8 @@ os.write(1, " ".join(survived).encode())
 def test_of_all_calls_only_these_are_survived() -> None:
     status, said = run(EVERY_CALL, Limits(cpu_seconds=60), sealed=False)
     assert status == 0
-    # Newer kernels answer this one before any filter, with a signal of its own.
-    survived = set(said.decode().split()) - {"uretprobe", "335"}
+    # Newer kernels on x86 answer these two before any filter, and refuse them to anyone but their own probes.
+    survived = set(said.decode().split()) - {"uretprobe", "335", "uprobe", "336"}
     assert survived == {name for group in SURVIVED for name in group.split()}
 
 
@@ -154,10 +154,13 @@ def test_the_seal_holds_for_a_thread_that_was_there_before() -> None:
 
 
 def test_what_a_thread_does_it_may_do() -> None:
+    # One writer at the end: a memory file has no lock for writers who come at the same moment.
     body = (
-        "def work():\n    b = bytearray(40 << 20); time.sleep(0.01); os.write(1, b'ran')\n"
+        "ran = []\n"
+        "def work():\n    b = bytearray(40 << 20); time.sleep(0.01); ran.append(b'ran')\n"
         "ts = [threading.Thread(target=work) for _ in range(3)]\n"
-        "for t in ts: t.start()\nfor t in ts: t.join()"
+        "for t in ts: t.start()\nfor t in ts: t.join()\n"
+        "os.write(1, b''.join(ran))"
     )
     assert run(body) == (0, b"ranranran")
 

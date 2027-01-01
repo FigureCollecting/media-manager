@@ -81,6 +81,9 @@ markers = [
 ]
 
 [tool.coverage.run]
+# CI puts the data of several jobs together, and one of them runs in a container
+# with another path to the same files.
+relative_files = true
 # Generated in the build from the pinned proto (scripts/gen_spine_stubs.py).
 omit = ["app/spine/media_v1/media_pb2*"]
 
