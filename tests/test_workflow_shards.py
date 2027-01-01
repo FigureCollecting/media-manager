@@ -27,6 +27,13 @@ MATRIX, PICTURES, GATE = "test-shard", "test-pictures", "test"
 RESULTS = {"SHARDS": MATRIX, "PICTURES": PICTURES}
 #: What every shard runs; its own tests follow.
 RUN = "poetry run pytest --cov=app --cov-report= --cov-fail-under=0 "
+#: The gate runs this file too: a shard that loses it would lose the check of the shards. Only the last test needs the
+#: application, which the gate does not install.
+HERE = "tests/test_workflow_shards.py"
+CHECK = (
+    f"poetry run pytest --no-cov --noconftest {HERE}"
+    f" --deselect {HERE}::test_the_shards_together_are_the_whole_suite"
+)
 
 
 def shards(doc: dict[str, Any]) -> dict[str, str]:
@@ -69,6 +76,8 @@ def problems(doc: dict[str, Any]) -> list[str]:
         must("if" not in job and "needs" not in job, "nothing can skip a shard")
         tests = step(job, "pytest")
         must(tests.get("run", "").startswith(RUN), "a shard runs its tests")
+        must(5 <= int(tests.get("timeout-minutes", 360)) <= 25, "a deadlock ends soon")
+        must(35 <= int(job.get("timeout-minutes", 360)) <= 45, "a slow download has time")
         must(tests.get("env", {}).get("COVERAGE_FILE") == data, "a shard keeps its coverage data")
         keep = step(job, "actions/upload-artifact").get("with", {})
         must(keep.get("path") == data, "a shard hands its data over")
@@ -79,7 +88,9 @@ def problems(doc: dict[str, Any]) -> list[str]:
     for job in (gate, matrix, jobs[PICTURES]):
         must(job.get("continue-on-error", "false") == "false", "a red job is red")
         must(all("continue-on-error" not in one for one in job["steps"]), "a red step is red")
-        must(5 <= int(job.get("timeout-minutes", 360)) <= 25, "a deadlock ends soon")
+    must(5 <= int(gate.get("timeout-minutes", 360)) <= 25, "the gate ends soon")
+    check = {key: value for key, value in step(gate, "pytest").items() if key != "name"}
+    must(check == {"run": CHECK}, "the gate checks the shards itself")
 
     fetch = step(gate, "actions/download-artifact").get("with", {})
     must(fetch.get("pattern") == "coverage-*", "the gate fetches all data")
@@ -103,7 +114,7 @@ def test_the_workflow_follows_the_rules() -> None:
 
 
 def test_every_job_names_its_runner() -> None:
-    """``ubuntu-latest`` moved to another release under us, with other libraries and another kernel."""
+    """``ubuntu-latest`` moved to another release under us. The name fixes the libraries, not the kernel."""
     runners = {job_id: job.get("runs-on") for job_id, job in BUILD["jobs"].items()}
     assert runners == dict.fromkeys(BUILD["jobs"], "ubuntu-24.04")
 
@@ -140,6 +151,18 @@ def spoil_step(job: str, words: str, key: str, value: str) -> Callable[[dict[str
     return spoil
 
 
+def spoil_tests(job: str, key: str, value: str | None) -> Callable[[dict[str, Any]], None]:
+    """Set (or, with None, remove) an entry of the step that runs pytest."""
+
+    def spoil(doc: dict[str, Any]) -> None:
+        tests = step(doc["jobs"][job], "pytest")
+        tests.pop(key, None)
+        if value is not None:
+            tests[key] = value
+
+    return spoil
+
+
 @pytest.mark.parametrize(
     ("spoil", "says"),
     [
@@ -169,7 +192,14 @@ def spoil_step(job: str, words: str, key: str, value: str) -> Callable[[dict[str
         (change(PICTURES, "needs", to=["lint"]), "nothing can skip a shard"),
         (change(PICTURES, "continue-on-error", to="true"), "a red job is red"),
         (change(PICTURES, "steps", "5", "continue-on-error", to="true"), "a red step is red"),
-        (change(MATRIX, "timeout-minutes"), "a deadlock ends soon"),
+        (change(MATRIX, "timeout-minutes"), "a slow download has time"),
+        (change(PICTURES, "timeout-minutes", to="20"), "a slow download has time"),
+        (spoil_tests(MATRIX, "timeout-minutes", "40"), "a deadlock ends soon"),
+        (spoil_tests(PICTURES, "timeout-minutes", None), "a deadlock ends soon"),
+        (change(GATE, "timeout-minutes"), "the gate ends soon"),
+        (spoil_tests(GATE, "run", None), "the gate checks the shards itself"),
+        (spoil_tests(GATE, "run", f"{CHECK} || true"), "the gate checks the shards itself"),
+        (spoil_tests(GATE, "if", "failure()"), "the gate checks the shards itself"),
         (spoil_step(MATRIX, "upload-artifact", "if-no-files-found", "warn"), "no data is an error"),
         (
             spoil_step(PICTURES, "upload-artifact", "include-hidden-files", "false"),
