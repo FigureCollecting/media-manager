@@ -1,0 +1,49 @@
+# The picture store and its decoders: one small image for all containers of the pod.
+#   store    python -m app.picture_store.server             holds the tenants' bucket keys, decodes nothing
+#   decoder  python -m app.pictures.server <socket path>    one for each tenant: decodes, holds nothing
+# No database driver, queue, web framework or catalogue code. It writes no file but the decoder's socket.
+
+# grpcio-tools stays in this stage.
+FROM python:3.12.16-slim AS stubs
+WORKDIR /src
+RUN pip install --no-cache-dir grpcio-tools==1.84.0
+COPY proto/media/pictures /src/proto/media/pictures
+COPY app/picture_store/v1/__init__.py /src/app/picture_store/v1/__init__.py
+COPY scripts/gen_picture_stubs.py /src/scripts/gen_picture_stubs.py
+RUN python scripts/gen_picture_stubs.py /src
+
+# The versions of poetry.lock as constraints: pip takes only what the five packages below need, at these versions.
+FROM python:3.12.16-slim AS constraints
+WORKDIR /src
+COPY pyproject.toml poetry.lock README.md /src/
+RUN pip install --no-cache-dir poetry==2.5.2 poetry-plugin-export==1.10.2 && \
+    poetry check --lock && \
+    poetry export -f requirements.txt --only main --without-hashes -o /tmp/locked.txt && \
+    sed -E 's/\[[^]]*\]//' /tmp/locked.txt > /tmp/constraints.txt
+
+FROM python:3.12.16-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# The libvips line of Dockerfile.api. It brings libheif with the libde265 decoder (HEIC) and no encoder for it.
+RUN apt-get update && apt-get install -y --no-install-recommends libvips \
+    && apt-get install -y --no-install-recommends --only-upgrade zlib1g libzstd1 login.defs passwd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=constraints /tmp/constraints.txt /tmp/constraints.txt
+RUN pip install --no-cache-dir -c /tmp/constraints.txt grpcio protobuf boto3 pyvips opentelemetry-sdk \
+    && pip uninstall -y pip \
+    && rm /tmp/constraints.txt
+
+WORKDIR /app
+COPY app/__init__.py /app/app/__init__.py
+COPY app/pictures /app/app/pictures
+COPY app/picture_store /app/app/picture_store
+COPY app/telemetry/__init__.py app/telemetry/log.py app/telemetry/redact.py app/telemetry/tracing.py /app/app/telemetry/
+COPY --from=stubs /src/app/picture_store/v1/ /app/app/picture_store/v1/
+
+USER 10001:10001
+EXPOSE 50051 8081
+
+CMD ["python", "-m", "app.picture_store.server"]
