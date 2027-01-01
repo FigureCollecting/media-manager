@@ -537,7 +537,7 @@ def test_a_taken_port_ends_the_process_loudly(
 ) -> None:
     monkeypatch.setattr(server_module, "s3_client", Clients())
     with socket.socket() as taken:
-        taken.bind(("0.0.0.0", int(one.env["PICTURES_HEALTH_PORT"])))
+        taken.bind(("127.0.0.1", int(one.env["PICTURES_HEALTH_PORT"])))
         taken.listen()
         assert server_module.main(one.env, wait=lambda: None) == 2
     entry = json.loads(capsys.readouterr().out.splitlines()[-1])
